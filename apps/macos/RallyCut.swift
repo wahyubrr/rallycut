@@ -14,6 +14,39 @@ struct RallyCutApp: App {
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
+        .commands { AboutCommands() }
+
+        Window("About RallyCut", id: "about") {
+            AboutView()
+        }
+        .windowResizability(.contentSize)
+    }
+}
+
+struct AboutCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+    var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button("About RallyCut") { openWindow(id: "about") }
+        }
+    }
+}
+
+struct AboutView: View {
+    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    private let repository = URL(string: "https://github.com/wahyubrr/rallycut")!
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable().frame(width: 92, height: 92)
+            Text("RallyCut").font(.system(size: 26, weight: .bold, design: .rounded))
+            Text("Version \(version)").foregroundStyle(.secondary)
+            Divider().padding(.vertical, 6)
+            Text("Created by Wahyu Berlianto").font(.headline)
+            Link("github.com/wahyubrr/rallycut", destination: repository)
+        }
+        .padding(28).frame(width: 350)
     }
 }
 
