@@ -1,3 +1,4 @@
+mod installer;
 mod updates;
 use rallycut_core::motion::Court;
 use rallycut_ffmpeg::{Cut, Media};
@@ -95,6 +96,13 @@ fn report(out: &Path) -> io::Result<fs::File> {
 }
 fn run() -> Result<()> {
     let flags: Vec<_> = env::args_os().skip(1).collect();
+    if flags.first().is_some_and(|f| f == "--install-update") {
+        let beta = flags.len() == 3 && flags[2] == "--beta";
+        if flags.len() != 2 && !beta {
+            return Err("Expected a version and optional --beta".into());
+        }
+        return updates::install(&flags[1].to_string_lossy(), beta);
+    }
     if flags.first().is_some_and(|f| f == "--check-updates") {
         return match flags.as_slice() {
             [_] => updates::check(false),

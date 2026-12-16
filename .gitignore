@@ -24,3 +24,7 @@ Thumbs.db
 
 /target/
 /apps/desktop/target/
+
+# Private release signing material
+/.rallycut-keys/
+*.pk8

@@ -6,8 +6,9 @@ bounce or another court can trigger a clip.
 
 ## macOS app
 
-Open `bin/RallyCut.app` in Finder, or unzip the macOS archive and drag
-RallyCut into Applications. Select **Choose Videos** or **Choose Folder**.
+Open the macOS DMG and drag RallyCut onto Applications. Eject the disk
+image and open RallyCut from Applications. For a local build, open
+`bin/RallyCut.app` in Finder. Select **Choose Videos** or **Choose Folder**.
 Use Command-click for multiple items or drop videos and folders together
 into the window. Each new selection replaces the previous selection.
 The appearance picker remembers **System**, **Light**, or **Dark**.
@@ -108,7 +109,11 @@ engine as the Mac app. The packages are designed for x64 Windows and Linux
 desktops with OpenGL and a desktop file picker. Linux builds target Ubuntu
 22.04 or newer with X11 or Wayland and an XDG desktop portal.
 
-Extract the complete archive. Keep both executables together. Start
+On Windows, run the **windows-x64-setup.exe** installer to install RallyCut
+for your account, with a Start menu entry and an optional desktop shortcut.
+Remove it from Windows Settings under Installed apps.
+
+For portable builds, extract the complete archive. Keep both executables together. Start
 `RallyCut-Desktop.exe` on Windows or `./RallyCut-Desktop` on Linux.
 The sibling `rallycut` executable runs the engine and contains FFmpeg and
 FFprobe. Use it directly for command line processing.
@@ -123,10 +128,11 @@ process a synthetic video, and upload the following workflow artifacts.
 
 | Artifact | Contents |
 | --- | --- |
-| RallyCut-windows-x64.zip | Windows desktop app and CLI |
-| RallyCut-linux-x64.tar.gz | Linux desktop app and CLI |
+| RallyCut-v0.2.0-windows-x64-setup.exe | Windows installer built with Inno Setup 6 |
+| RallyCut-v0.2.0-windows-x64.zip | Windows desktop app and CLI |
+| RallyCut-v0.2.0-linux-x64.tar.gz | Linux desktop app and CLI |
 
-Download the archive for your platform and extract it once. The SHA-256
+The Windows job tests silent installation and removal. The SHA-256
 checksum for each archive appears in the workflow run summary.
 The workflow does not publish releases. Preview builds include FFmpeg source,
 its build script and LGPL license. They use the MPEG-4 Part 2 encoder for
@@ -153,7 +159,17 @@ Open **About RallyCut** on macOS or **About** on Windows and Linux.
 Choose **Stable** for published stable builds or **Stable + beta** to
 include GitHub prereleases, then click **Check for Updates**. The check
 shows the latest compatible version, release notes and a GitHub link.
-Download and install the replacement manually.
+When a newer release has a signature, choose **Download, Install and Restart**.
+Finish processing first. The installer verifies the archive and engine version
+before closing the app. Use the GitHub link for manual installs or unsigned
+releases. Installation requires a writable directory and the original app name.
+The first upgrade from a version without this feature must be installed manually.
+
+The updater restores the previous files if replacement fails or the new
+process exits within three seconds. It cannot detect later crashes or recover
+automatically from power loss. If restoration fails, look for the previous
+files in the hidden .rallycut-update-*/previous directory next to the app.
+
 
 **Check GitHub on startup** is off by default. Enabling it checks once per
 launch and shows a notice when a newer compatible release is available.
@@ -167,3 +183,31 @@ recent releases, ignores drafts, and compares semantic version tags such as
 the OS and architecture in its name, such as `RallyCut-v0.2.0-macos-arm64.zip`,
 `RallyCut-v0.2.0-windows-x64.zip` or `RallyCut-v0.2.0-linux-x64.tar.gz`.
 CI artifacts alone are not visible to the updater.
+
+### Sign a release
+
+The app pins the Ed25519 public key in `crates/rallycut-cli/release.pub`.
+Back up `.rallycut-keys/release.pk8` securely outside the checkout. Do not
+commit or upload it. Only the release owner needs the private key. A new
+identity requires a manual migration for existing installations.
+
+1. Match the workspace, desktop and macOS versions. Build the macOS app and
+   run `packaging/prepare-macos-release.sh` on the signing machine. It creates
+   the versioned ZIP, detached signature, DMG and SHA256SUMS. Finder must
+   be running for the disk image layout. Allow Terminal to control Finder
+   if prompted. Use `SKIP_DMG=1` for an archive-only build.
+2. Download the matching desktop archives from trusted CI builds. Keep
+   the archive names and internal directories unchanged. Sign the final
+   files locally from the project root, for example
+
+   ```sh
+   cargo run --locked -p rallycut-cli --example sign-update -- \
+     bin/releases/v0.2.0/RallyCut-v0.2.0-windows-x64.zip \
+     bin/releases/v0.2.0/RallyCut-v0.2.0-linux-x64.tar.gz
+   ```
+
+3. Upload the DMG and Windows setup EXE for manual installation.
+   Attach each archive and its matching .sig to the same GitHub release
+   tagged vMAJOR.MINOR.PATCH. The raw signature covers the exact filename,
+   a newline and the binary SHA-256 digest. Renaming or modifying an archive
+   invalidates the signature. A checksum by itself cannot authorize installation.

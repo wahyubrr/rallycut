@@ -670,22 +670,24 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rallycut-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rallycut-core",
  "rallycut-ffmpeg",
  "reqwest",
+ "ring",
  "semver",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "rallycut-core"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "rallycut-ffmpeg"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rallycut-core",
  "tempfile",

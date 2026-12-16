@@ -135,6 +135,26 @@ impl App {
         self.results.clear();
         self.status = "Ready".into();
     }
+    fn destination_label(&self) -> String {
+        if let Some(path) = &self.output {
+            return path.display().to_string();
+        }
+        let mut dirs = self.sources.iter().map(|p| {
+            if p.is_dir() {
+                p.as_path()
+            } else {
+                p.parent().unwrap_or(p)
+            }
+        });
+        let Some(first) = dirs.next() else {
+            return "Output folder beside the recording".into();
+        };
+        if dirs.any(|d| d != first) {
+            "Output folder in each input directory".into()
+        } else {
+            first.join("output").display().to_string()
+        }
+    }
     fn start(&mut self) -> std::io::Result<()> {
         self.results.clear();
         let mut cmd = Command::new(engine_path()?);
@@ -249,7 +269,7 @@ impl eframe::App for App {
         let busy = self.job.is_some();
         if busy {
             ctx.request_repaint_after(Duration::from_millis(120));
-        } else {
+        } else if !self.updates.installing() {
             self.select(ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -258,164 +278,344 @@ impl eframe::App for App {
                     .collect()
             }));
         }
-        let accent = if ctx.style().visuals.dark_mode {
+        let dark = ctx.style().visuals.dark_mode;
+        let accent = if dark {
             LIME
         } else {
-            INK
+            Color32::from_rgb(5, 99, 74)
         };
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(10., 10.);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let icon = self.icon.get_or_insert_with(|| {
-                        ctx.load_texture(
-                            "tennis",
-                            egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo().rgba),
-                            Default::default(),
-                        )
-                    });
-                    ui.image((icon.id(), Vec2::splat(40.)));
-                    ui.heading("RallyCut");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("About").clicked() {
-                            self.about = true;
-                        }
-                        ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, "Dark");
-                        ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, "Light");
-                        ui.selectable_value(
-                            &mut self.theme,
-                            egui::ThemePreference::System,
-                            "System",
-                        );
-                        ctx.set_theme(self.theme);
-                    });
-                });
-                ui.separator();
-                self.updates.notify(ui, &mut self.about);
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(10.);
-                        ui.label(
-                            RichText::new(if self.sources.is_empty() {
-                                "Drop videos or folders here".into()
-                            } else {
-                                format!("{} selected", self.sources.len())
-                            })
-                            .strong()
-                            .size(19.)
-                            .color(accent),
-                        );
-                        ui.label("MOV and MP4  ·  Processed locally");
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Choose videos…").clicked() {
-                                if let Some(paths) = rfd::FileDialog::new()
-                                    .add_filter("Recordings", &["mov", "mp4", "MOV", "MP4"])
-                                    .pick_files()
-                                {
-                                    self.select(paths)
-                                }
+        let icon = self
+            .icon
+            .get_or_insert_with(|| {
+                ctx.load_texture(
+                    "tennis",
+                    egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo().rgba),
+                    Default::default(),
+                )
+            })
+            .id();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.inner_margin(28))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect().expand(28.);
+                let (start, mid, end) = if dark {
+                    (
+                        Color32::from_rgb(11, 31, 32),
+                        Color32::from_rgb(16, 26, 27),
+                        Color32::from_gray(22),
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(237, 250, 242),
+                        Color32::from_rgb(246, 253, 249),
+                        Color32::WHITE,
+                    )
+                };
+                let mut mesh = egui::Mesh::default();
+                for (point, color) in [
+                    (rect.left_top(), start),
+                    (rect.right_top(), mid),
+                    (rect.right_bottom(), end),
+                    (rect.left_bottom(), mid),
+                ] {
+                    mesh.colored_vertex(point, color);
+                }
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                ui.painter().add(mesh);
+                ui.spacing_mut().item_spacing = Vec2::new(8., 10.);
+                ui.spacing_mut().button_padding = Vec2::new(9., 5.);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.image((icon, Vec2::splat(34.)));
+                        ui.label(RichText::new("RallyCut").size(29.).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("About").clicked() {
+                                self.about = true;
                             }
-                            if ui.button("Choose folders…").clicked() {
-                                if let Some(paths) = rfd::FileDialog::new().pick_folders() {
-                                    self.select(paths)
+                            ui.spacing_mut().item_spacing.x = 2.;
+                            ui.selectable_value(
+                                &mut self.theme,
+                                egui::ThemePreference::Dark,
+                                "Dark",
+                            );
+                            ui.selectable_value(
+                                &mut self.theme,
+                                egui::ThemePreference::Light,
+                                "Light",
+                            );
+                            ui.selectable_value(
+                                &mut self.theme,
+                                egui::ThemePreference::System,
+                                "System",
+                            );
+                            ctx.set_theme(self.theme);
+                        });
+                    });
+                    self.updates.notify(ui, &mut self.about);
+                    ui.add_space(10.);
+                    ui.add_enabled_ui(!busy && !self.updates.installing(), |ui| {
+                        let hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
+                        let size = Vec2::new(ui.available_width(), 152.);
+                        ui.allocate_ui_with_layout(
+                            size,
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                let area = ui.max_rect();
+                                ui.painter().rect_filled(
+                                    area,
+                                    14.,
+                                    accent.gamma_multiply(if hover { 0.15 } else { 0.045 }),
+                                );
+                                let mut path = Vec::new();
+                                for (i, corner) in [
+                                    area.right_bottom(),
+                                    area.left_bottom(),
+                                    area.left_top(),
+                                    area.right_top(),
+                                ]
+                                .iter()
+                                .enumerate()
+                                {
+                                    let angle = i as f32 * std::f32::consts::FRAC_PI_2;
+                                    let center = *corner
+                                        - Vec2::angled(angle + std::f32::consts::FRAC_PI_4)
+                                            * 14_f32.hypot(14.);
+                                    for j in 0..=8 {
+                                        path.push(
+                                            center
+                                                + Vec2::angled(
+                                                    angle + j as f32 * std::f32::consts::PI / 16.,
+                                                ) * 14.,
+                                        );
+                                    }
+                                }
+                                path.push(path[0]);
+                                ui.painter().extend(egui::Shape::dashed_line(
+                                    &path,
+                                    egui::Stroke::new(1., accent.gamma_multiply(0.5)),
+                                    6.,
+                                    5.,
+                                ));
+                                let empty = self.sources.is_empty();
+                                ui.add_space(if empty { 20. } else { 8. });
+                                ui.label(
+                                    RichText::new(if empty { "↓" } else { "▶" })
+                                        .size(24.)
+                                        .color(accent),
+                                );
+                                let names = self
+                                    .sources
+                                    .iter()
+                                    .map(|p| {
+                                        p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("  •  ");
+                                let title = match self.sources.len() {
+                                    0 => "Drop videos or folders here".into(),
+                                    1 => names.clone(),
+                                    n => format!("{n} items selected"),
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(title).strong().size(16.))
+                                        .truncate(),
+                                );
+                                if !empty {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(names).weak()).truncate(),
+                                    )
+                                    .on_hover_text(
+                                        self.sources
+                                            .iter()
+                                            .map(|p| p.display().to_string())
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                    );
+                                }
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(264., 28.),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_sized(
+                                                [128., 28.],
+                                                egui::Button::new("Choose Videos…"),
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(paths) = rfd::FileDialog::new()
+                                                .add_filter(
+                                                    "Recordings",
+                                                    &["mov", "mp4", "MOV", "MP4"],
+                                                )
+                                                .pick_files()
+                                            {
+                                                self.select(paths);
+                                            }
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                [128., 28.],
+                                                egui::Button::new("Choose Folder…"),
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Some(paths) =
+                                                rfd::FileDialog::new().pick_folders()
+                                            {
+                                                self.select(paths);
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                        ui.add_space(8.);
+                        ui.strong("Export");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.;
+                            let width = (ui.available_width() - 4.) / 3.;
+                            for (mode, label) in [
+                                (Mode::Combined, "Combined video"),
+                                (Mode::Split, "Separate clips"),
+                                (Mode::Report, "Timestamps only"),
+                            ] {
+                                if ui
+                                    .add_sized(
+                                        [width, 28.],
+                                        egui::SelectableLabel::new(self.mode == mode, label),
+                                    )
+                                    .clicked()
+                                {
+                                    self.mode = mode;
                                 }
                             }
                         });
-                        if !self.sources.is_empty() {
-                            egui::ScrollArea::vertical()
-                                .id_salt("inputs")
-                                .max_height(60.)
-                                .show(ui, |ui| {
-                                    for p in &self.sources {
-                                        ui.small(p.display().to_string());
+                        ui.weak(match self.mode {
+                            Mode::Combined => {
+                                "One highlight video per recording and a Markdown report."
+                            }
+                            Mode::Split => "A folder of clips per recording and a Markdown report.",
+                            Mode::Report => "A Markdown report with estimated start and end times.",
+                        });
+                        ui.add_space(8.);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Change…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                    self.output = Some(p);
+                                    self.results.clear();
+                                    self.status = "Ready".into();
+                                }
+                            }
+                            if self.output.is_some() && ui.button("Reset").clicked() {
+                                self.output = None;
+                                self.results.clear();
+                                self.status = "Ready".into();
+                            }
+                            let dest = self.destination_label();
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(egui::Label::new(&dest).truncate())
+                                        .on_hover_text(&dest);
+                                },
+                            );
+                        });
+                        ui.separator();
+                        ui.collapsing("Detection and quality", |ui| {
+                            ui.checkbox(&mut self.fast, "Fast mode • Use audio only");
+                            ui.add_enabled(
+                                self.mode != Mode::Report,
+                                egui::Checkbox::new(
+                                    &mut self.precise,
+                                    "Precise cuts • Re-encode video and audio",
+                                ),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.threshold, 3..=25)
+                                    .text("Detection threshold"),
+                            );
+                            ui.add_enabled(
+                                !self.fast,
+                                egui::TextEdit::singleline(&mut self.court)
+                                    .hint_text("Court %: left, top, width, height"),
+                            );
+                        });
+                    });
+                    ui.add_space(8.);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if busy {
+                            if ui.button("Stop").clicked() {
+                                self.job = None;
+                                self.status = "Stopped. Partial files may remain.".into();
+                            }
+                            ui.spinner();
+                        } else {
+                            let process = egui::Button::new(
+                                RichText::new("Process")
+                                    .color(if dark { INK } else { Color32::WHITE })
+                                    .strong(),
+                            )
+                            .fill(accent)
+                            .min_size(Vec2::new(104., 34.));
+                            if ui
+                                .add_enabled(
+                                    !self.sources.is_empty() && !self.updates.installing(),
+                                    process,
+                                )
+                                .clicked()
+                            {
+                                if let Err(e) = self.start() {
+                                    self.status =
+                                        format!("Could not start the bundled engine: {e}");
+                                }
+                            }
+                            if self.results.len() == 1 {
+                                if ui.button("Open folder").clicked() {
+                                    if let Err(e) = open_folder(self.results.first().unwrap()) {
+                                        self.status = e.to_string();
+                                    }
+                                }
+                            } else if self.results.len() > 1 {
+                                ui.menu_button("Open folder", |ui| {
+                                    for p in &self.results {
+                                        if ui.button(p.display().to_string()).clicked() {
+                                            if let Err(e) = open_folder(p) {
+                                                self.status = e.to_string();
+                                            }
+                                            ui.close_menu();
+                                        }
                                     }
                                 });
-                        }
-                    });
-                    ui.separator();
-                    ui.strong("Export");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.mode, Mode::Combined, "Combined video");
-                        ui.selectable_value(&mut self.mode, Mode::Split, "Separate clips");
-                        ui.selectable_value(&mut self.mode, Mode::Report, "Timestamps only");
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Output folder…").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                self.output = Some(p);
-                                self.results.clear();
                             }
                         }
-                        if self.output.is_some() && ui.button("Reset").clicked() {
-                            self.output = None;
-                            self.results.clear();
-                        }
-                        ui.label(
-                            self.output
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| "output/ beside each recording".into()),
-                        );
-                    });
-                    ui.collapsing("Detection and quality", |ui| {
-                        ui.checkbox(&mut self.fast, "Fast mode (audio only)");
-                        ui.add_enabled(
-                            self.mode != Mode::Report,
-                            egui::Checkbox::new(&mut self.precise, "Precise cuts (re-encode)"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.threshold, 3..=25)
-                                .text("Detection threshold"),
-                        );
-                        ui.add_enabled(
-                            !self.fast,
-                            egui::TextEdit::singleline(&mut self.court)
-                                .hint_text("Court %: left, top, width, height"),
-                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&self.status).weak()).truncate())
+                                .on_hover_text(&self.status);
+                        });
                     });
                 });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if busy {
-                        ui.spinner();
-                        if ui.button("Stop").clicked() {
-                            self.job = None;
-                            self.status = "Stopped. Partial files may remain.".into();
-                        }
-                    } else if ui
-                        .add_enabled(
-                            !self.sources.is_empty(),
-                            egui::Button::new(RichText::new("Process").color(INK).strong())
-                                .fill(LIME)
-                                .min_size(Vec2::new(120., 36.)),
-                        )
-                        .clicked()
-                    {
-                        if let Err(e) = self.start() {
-                            self.status = format!("Could not start the bundled engine: {e}");
-                        }
-                    }
-                });
-                ui.label(&self.status);
-                if !busy {
-                    for p in &self.results {
-                        if ui.button(format!("Open {}", p.display())).clicked() {
-                            if let Err(e) = open_folder(p) {
-                                self.status = e.to_string();
-                            }
-                        }
-                    }
-                }
             });
-        });
         egui::Window::new("About RallyCut")
             .open(&mut self.about)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .resizable(false)
+            .vscroll(true)
+            .default_width(340.)
             .show(ctx, |ui| {
-                ui.heading(concat!("RallyCut ", env!("CARGO_PKG_VERSION")));
-                ui.label("Created by Wahyu Berlianto");
-                ui.hyperlink("https://github.com/wahyubrr/rallycut");
-                self.updates.show(ui);
+                ui.vertical_centered(|ui| {
+                    ui.image((icon, Vec2::splat(92.)));
+                    ui.label(RichText::new("RallyCut").strong().size(26.));
+                    ui.weak(concat!("Version ", env!("CARGO_PKG_VERSION")));
+                    ui.separator();
+                    ui.strong("Created by Wahyu Berlianto");
+                    ui.hyperlink_to(
+                        "github.com/wahyubrr/rallycut",
+                        "https://github.com/wahyubrr/rallycut",
+                    );
+                    self.updates.show(ui, self.job.is_some());
+                });
             });
     }
 }
@@ -424,8 +624,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("RallyCut")
             .with_icon(logo())
-            .with_inner_size([600., 540.])
-            .with_min_inner_size([460., 440.]),
+            .with_inner_size([588., 568.])
+            .with_min_inner_size([520., 440.]),
         ..Default::default()
     };
     eframe::run_native(

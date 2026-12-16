@@ -8,6 +8,7 @@ on:
       - 'crates/**'
       - 'Cargo.*'
       - 'packaging/build-media.sh'
+      - 'packaging/windows.iss'
       - '.github/workflows/desktop.yml'
 permissions:
   contents: read
@@ -96,11 +97,43 @@ jobs:
             tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
             archive="$PACKAGE.tar.gz"
           fi
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          release="RallyCut-v$version-${archive#RallyCut-}"
+          mv "$archive" "$release"
+          archive="$release"
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
           echo "### SHA-256" >> "$GITHUB_STEP_SUMMARY"
           sha256sum "$archive" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ steps.package.outputs.archive }}
+          archive: false
+          if-no-files-found: error
+      - name: Build and test Windows setup
+        if: runner.os == 'Windows'
+        id: setup
+        shell: pwsh
+        run: |
+          $archive = '${{ steps.package.outputs.archive }}'
+          $version = ($archive -replace '^RallyCut-v','') -replace '-windows-x64.zip$',''
+          $setup = $archive.Replace('.zip','-setup.exe')
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $compiler)) { choco install innosetup --yes --no-progress }
+          & $compiler "/DVersion=$version" packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { throw "Setup compilation failed" }
+          $dir = Join-Path $env:RUNNER_TEMP 'RallyCut test'
+          $flags = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          $install = Start-Process ".\$setup" "$flags /DIR=`"$dir`"" -Wait -PassThru
+          if ($install.ExitCode -or !(Test-Path "$dir\RallyCut-Desktop.exe")) { throw "Install failed" }
+          & "$dir\rallycut.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "Installed engine failed" }
+          $remove = Start-Process "$dir\unins000.exe" $flags -Wait -PassThru
+          if ($remove.ExitCode -or (Test-Path "$dir\RallyCut-Desktop.exe")) { throw "Uninstall failed" }
+          "setup=$setup" >> $env:GITHUB_OUTPUT
+          "$(Get-FileHash $setup | Select-Object -ExpandProperty Hash)  $setup" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Windows'
+        with:
+          path: ${{ steps.setup.outputs.setup }}
           archive: false
           if-no-files-found: error

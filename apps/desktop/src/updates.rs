@@ -9,6 +9,7 @@ use std::{
 #[derive(serde::Deserialize)]
 struct Release {
     available: bool,
+    installable: bool,
     version: String,
     notes: String,
     url: String,
@@ -18,9 +19,65 @@ struct Release {
 pub struct Updates {
     beta: bool,
     automatic: bool,
+    installation: Option<Receiver<Result<(), String>>>,
     pending: Option<Receiver<Result<Release, String>>>,
     release: Option<Release>,
     error: Option<String>,
+}
+
+fn install(version: String, beta: bool) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let engine = super::engine_path().map_err(|e| e.to_string())?;
+    // Windows keeps the running executable locked. Run a separate helper.
+    #[cfg(windows)]
+    let engine = {
+        let copy = engine.with_file_name(".rallycut-updater.exe");
+        if copy.exists() {
+            std::fs::remove_file(&copy).map_err(|e| e.to_string())?
+        }
+        let mut file = std::fs::File::create_new(&copy).map_err(|e| e.to_string())?;
+        std::io::copy(
+            &mut std::fs::File::open(engine).map_err(|e| e.to_string())?,
+            &mut file,
+        )
+        .map_err(|e| e.to_string())?;
+        copy
+    };
+    let mut cmd = Command::new(engine);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.args(["--install-update", &version]);
+    if beta {
+        cmd.arg("--beta");
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut reply)
+        .map_err(|e| e.to_string())?;
+    if reply.trim() != "READY" {
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        return Err(format!(
+            "Installation failed. {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"INSTALL\n")
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn query(beta: bool) -> Result<Release, String> {
@@ -67,7 +124,28 @@ impl Updates {
             let _ = tx.send(query(beta));
         });
     }
+    pub fn installing(&self) -> bool {
+        self.installation.is_some()
+    }
     pub fn notify(&mut self, ui: &mut egui::Ui, about: &mut bool) {
+        if let Some(rx) = &self.installation {
+            match rx.try_recv() {
+                Ok(Ok(())) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(Err(e)) => {
+                    self.error = Some(e);
+                    self.installation = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(150))
+                }
+                Err(_) => {
+                    self.error = Some("Installer stopped.".into());
+                    self.installation = None;
+                }
+            }
+            ui.label("Downloading and verifying update…");
+            return;
+        }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(Ok(info)) => {
@@ -99,8 +177,12 @@ impl Updates {
             }
         }
     }
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui, busy: bool) {
         ui.separator();
+        if self.installing() {
+            ui.label("Downloading and verifying update…");
+            return;
+        }
         ui.add_enabled_ui(self.pending.is_none(), |ui| {
             ui.horizontal(|ui| {
                 ui.label("Channel");
@@ -137,6 +219,24 @@ impl Updates {
                     .show(ui, |ui| {
                         ui.label(&info.notes);
                     });
+            }
+            if info.installable {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Download, Install and Restart"))
+                    .clicked()
+                {
+                    let (tx, rx) = mpsc::channel();
+                    self.installation = Some(rx);
+                    self.error = None;
+                    let version = info.version.clone();
+                    let beta = self.beta;
+                    thread::spawn(move || {
+                        let _ = tx.send(install(version, beta));
+                    });
+                }
+                if busy {
+                    ui.label("Wait for processing to finish.");
+                }
             }
             ui.hyperlink_to(
                 if info.available {

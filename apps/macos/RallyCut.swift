@@ -29,6 +29,7 @@ struct TennisMark: View {
 
 struct ReleaseInfo: Decodable {
     let available: Bool
+    let installable: Bool
     let version: String
     let notes: String
     let url: URL
@@ -49,12 +50,51 @@ final class UpdateModel: ObservableObject {
     @Published var release: ReleaseInfo?
     @Published var message = ""
     @Published var checking = false
+    @Published var installing = false
     private var started = false
 
     func onLaunch() {
         guard !started else { return }
         started = true
         if automatic { check() }
+    }
+    func install() {
+        guard let release, release.installable, !checking else { return }
+        checking = true
+        installing = true
+        message = "Downloading and verifying update…"
+        let args = ["--install-update", release.version] + (beta ? ["--beta"] : [])
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            let input = Pipe(), output = Pipe(), errors = Pipe()
+            process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/rallycut")
+            process.arguments = args
+            process.standardOutput = output
+            process.standardError = errors
+            process.standardInput = input
+            do {
+                try process.run()
+                let reply = output.fileHandleForReading.availableData
+                if String(decoding: reply, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "READY" {
+                    try input.fileHandleForWriting.write(contentsOf: Data("INSTALL\n".utf8))
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                    return
+                }
+                input.fileHandleForWriting.closeFile()
+                let detail = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                DispatchQueue.main.async {
+                    self.message = detail.isEmpty ? "Installation failed. Use the GitHub download." : detail
+                    self.installing = false
+                    self.checking = false
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.message = error.localizedDescription
+                    self.installing = false
+                    self.checking = false
+                }
+            }
+        }
     }
     func check() {
         guard !checking else { return }
@@ -101,17 +141,18 @@ final class UpdateModel: ObservableObject {
 @main
 struct RallyCutApp: App {
     @StateObject private var updates = UpdateModel()
+    @StateObject private var model = Model()
     @NSApplicationDelegateAdaptor(Delegate.self) var delegate
     var body: some Scene {
         Window("RallyCut", id: "main") {
-            Dashboard().environmentObject(updates).onAppear { updates.onLaunch() }
+            Dashboard().environmentObject(updates).environmentObject(model).onAppear { updates.onLaunch() }
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
         .commands { AboutCommands() }
 
         Window("About RallyCut", id: "about") {
-            AboutView().environmentObject(updates)
+            AboutView().environmentObject(updates).environmentObject(model)
         }
         .windowResizability(.contentSize)
     }
@@ -127,6 +168,7 @@ struct AboutCommands: Commands {
 }
 
 struct AboutView: View {
+    @EnvironmentObject private var model: Model
     @EnvironmentObject private var updates: UpdateModel
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     private let repository = URL(string: "https://github.com/wahyubrr/rallycut")!
@@ -157,6 +199,11 @@ struct AboutView: View {
                     ScrollView {
                         Text(verbatim: release.notes).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }.frame(height: 105)
+                }
+                if release.installable {
+                    Button("Download, Install and Restart") { updates.install() }
+                        .disabled(model.busy || updates.checking)
+                    if model.busy { Text("Wait for processing to finish.").font(.caption) }
                 }
                 Link(release.available ? "Download on GitHub ↗" : "View releases on GitHub ↗", destination: release.url)
             }
@@ -312,7 +359,7 @@ final class Model: ObservableObject {
 struct Dashboard: View {
     @EnvironmentObject private var updates: UpdateModel
     @Environment(\.openWindow) private var openWindow
-    @StateObject private var model = Model()
+    @EnvironmentObject private var model: Model
     @AppStorage("appearance") private var appearance = "System"
     private func applyAppearance(_ choice: String) {
         // Clearing the AppKit override restores live system appearance changes.
@@ -392,7 +439,7 @@ struct Dashboard: View {
                         }.disabled(model.fast)
                     }.padding(.top, 10)
                 }
-            }.disabled(model.busy)
+            }.disabled(model.busy || updates.installing)
             HStack(spacing: 10) {
                 if model.busy { ProgressView().controlSize(.small) }
                 Text(model.status).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
@@ -409,7 +456,7 @@ struct Dashboard: View {
                         Button("Open folder") { NSWorkspace.shared.open(folder) }
                     }
                     Button("Process") { model.start() }.keyboardShortcut(.defaultAction)
-                        .disabled(model.sources.isEmpty).tint(accent).foregroundStyle(dark ? ink : Color.white).buttonStyle(.borderedProminent)
+                        .disabled(model.sources.isEmpty || updates.installing).tint(accent).foregroundStyle(dark ? ink : Color.white).buttonStyle(.borderedProminent)
                 }
             }.controlSize(.large)
         }

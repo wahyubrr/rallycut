@@ -1,4 +1,4 @@
-//! Never execute remote content. Only link to version tags under our repository.
+//! Release selection and signed, platform-specific update downloads.
 use super::Result;
 use reqwest::blocking::Client;
 use semver::Version;
@@ -24,7 +24,7 @@ fn compatible(asset: &Value) -> bool {
         && (name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".dmg"))
 }
 
-pub fn check(beta: bool) -> Result<()> {
+fn latest(beta: bool) -> Result<Value> {
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("RallyCut/", env!("CARGO_PKG_VERSION")))
@@ -61,12 +61,98 @@ pub fn check(beta: bool) -> Result<()> {
     let result = match latest {
         Some((v, tag, r)) => json!({
             "available":v.cmp_precedence(&current).is_gt(),
+            "installable": signed_asset(r,&v).is_some() && v.cmp_precedence(&current).is_gt(),
             "version":v.to_string(),
             "url":format!("{PAGE}/tag/{tag}"),
             "notes":r["body"].as_str().unwrap_or("").chars().take(6000).collect::<String>()
         }),
-        None => json!({"available":false,"version":"","notes":"","url":PAGE}),
+        None => json!({"available":false,"installable":false,"version":"","notes":"","url":PAGE}),
     };
-    println!("{result}");
+    Ok(result)
+}
+
+pub fn check(beta: bool) -> Result<()> {
+    println!("{}", latest(beta)?);
     Ok(())
+}
+
+fn filename(version: &Version) -> String {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let arch = match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let ext = if os == "linux" { "tar.gz" } else { "zip" };
+    format!("RallyCut-v{version}-{os}-{arch}.{ext}")
+}
+
+fn signed_asset(r: &Value, v: &Version) -> Option<()> {
+    let file = filename(v);
+    let assets = r["assets"].as_array()?;
+    if r["tag_name"] != format!("v{v}") {
+        return None;
+    }
+    for name in [&file, &format!("{file}.sig")] {
+        if !assets
+            .iter()
+            .any(|a| a["name"] == *name && a["state"] == "uploaded")
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub fn install(request: &str, beta: bool) -> Result<()> {
+    use ring::{
+        digest::{Context, SHA256},
+        signature::{UnparsedPublicKey, ED25519},
+    };
+    use std::io::{Read, Write};
+    let version = Version::parse(request)?;
+    let info = latest(beta)?;
+    if info["installable"] != true || info["version"] != request {
+        return Err("Release changed or has no signature. Check again.".into());
+    }
+    let name = filename(&version);
+    let url = format!("{PAGE}/download/v{version}/{name}");
+    let client = Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(300))
+        .user_agent(concat!("RallyCut/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    let mut signature = vec![];
+    client
+        .get(format!("{url}.sig"))
+        .send()?
+        .error_for_status()?
+        .take(65)
+        .read_to_end(&mut signature)?;
+    if signature.len() != 64 {
+        return Err("Invalid signature file".into());
+    }
+    let mut archive = tempfile::NamedTempFile::new()?;
+    let mut hash = Context::new(&SHA256);
+    let mut body = client.get(url).send()?.error_for_status()?;
+    let mut buf = [0u8; 65536];
+    let mut total = 0usize;
+    loop {
+        let n = body.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > 512 * 1024 * 1024 {
+            return Err("Update exceeds 512 MiB".into());
+        }
+        hash.update(&buf[..n]);
+        archive.write_all(&buf[..n])?;
+    }
+    archive.flush()?;
+    let message = [name.as_bytes(), b"\n", hash.finish().as_ref()].concat();
+    UnparsedPublicKey::new(&ED25519, include_bytes!("../release.pub"))
+        .verify(&message, &signature)
+        .map_err(|_| "Update signature failed. Nothing installed.")?;
+    super::installer::apply(archive.path(), &version)
 }

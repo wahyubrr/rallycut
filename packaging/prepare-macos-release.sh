@@ -23,4 +23,9 @@ cp "releases/$tag.md" "$stage/notes.md"
     shasum -a 256 -c SHA256SUMS
 )
 mv "$stage/$name" "$stage/SHA256SUMS" "$stage/notes.md" "$dir/"
+cargo run --quiet --locked -p rallycut-cli --example sign-update -- "$dir/$name"
+if [ "${SKIP_DMG:-0}" != 1 ]; then
+    ./packaging/macos-dmg.sh
+    (cd "$dir" && shasum -a 256 "${name%.zip}.dmg" >> SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+fi
 echo "Local release candidate in $dir"
