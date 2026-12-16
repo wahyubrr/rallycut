@@ -100,3 +100,48 @@ publishing. The local build is for development.
 - `rallycut-cli` handles arguments, directories and Markdown output.
 
 The core is ready for native adapters. Swift and Kotlin bindings are pending.
+
+## Windows and Linux desktop preview
+
+The Rust desktop UI for Windows and Linux uses egui and the same processing
+engine as the Mac app. The packages are designed for x64 Windows and Linux
+desktops with OpenGL and a desktop file picker. Linux builds target Ubuntu
+22.04 or newer with X11 or Wayland and an XDG desktop portal.
+
+Extract the complete archive. Keep both executables together. Start
+`RallyCut-Desktop.exe` on Windows or `./RallyCut-Desktop` on Linux.
+The sibling `rallycut` executable runs the engine and contains FFmpeg and
+FFprobe. Use it directly for command line processing.
+
+### Build with GitHub Actions
+
+In **Actions → Windows and Linux desktop**, choose **Run workflow**.
+The workflow also starts on pushes to main that change the desktop app,
+engine or workflow. The two media jobs compile FFmpeg from source on Linux,
+using MinGW for the Windows tools. The desktop jobs build on the target OS,
+process a synthetic video, and upload the following workflow artifacts.
+
+| Artifact | Contents |
+| --- | --- |
+| RallyCut-windows-x64 | Portable ZIP and SHA256SUMS |
+| RallyCut-linux-x64 | Portable tar.gz and SHA256SUMS |
+
+Download the artifact and extract its outer ZIP to find the portable archive.
+The workflow does not publish releases. Preview builds include FFmpeg source,
+its build script and LGPL license. They use the MPEG-4 Part 2 encoder for
+precise cuts. Review notices and licenses for all dependencies before distribution.
+
+### Build locally
+
+With Rust and the matching FFmpeg tools in `.ffmpeg/`, run these commands
+from the repository root. On Linux, install the development packages listed
+in the desktop workflow first.
+
+```sh
+cargo build --locked --release -p rallycut-cli --features bundle
+cargo build --release --manifest-path apps/desktop/Cargo.toml
+```
+
+Copy `target/release/rallycut` and
+`apps/desktop/target/release/rallycut-desktop` into one folder. Both filenames
+end in .exe on Windows. Launch the desktop executable from that folder.

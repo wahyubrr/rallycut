@@ -1,0 +1,105 @@
+name: Windows and Linux desktop
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'packaging/build-media.sh'
+      - '.github/workflows/desktop.yml'
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux, windows]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm gcc-mingw-w64-x86-64 ffmpeg
+      - name: Build media programs
+        run: packaging/build-media.sh ${{ matrix.target }}
+      - name: Prepare a synthetic clip for the native job
+        run: |
+          ffmpeg -v error -f lavfi -i 'testsrc2=size=320x180:rate=25:duration=6' \
+            -f lavfi -i "aevalsrc=if(lt(mod(t\,1)\,0.04)\,0.6*sin(2*PI*750*t)\,0):s=48000:d=6" \
+            -c:v libx264 -g 25 -c:a aac build/media-${{ matrix.target }}/sample.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: media-${{ matrix.target }}
+          path: build/media-${{ matrix.target }}
+          retention-days: 2
+  desktop:
+    needs: media
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: windows
+            ext: .exe
+          - os: ubuntu-22.04
+            target: linux
+            ext: ''
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXT: ${{ matrix.ext }}
+      PACKAGE: RallyCut-${{ matrix.target }}-x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: media-${{ matrix.target }}
+          path: media
+      - name: Install Linux desktop development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Compile Rust engine and GUI
+        run: |
+          mkdir -p .ffmpeg "$PACKAGE"
+          cp media/ffmpeg"$EXT" media/ffprobe"$EXT" .ffmpeg/
+          chmod +x .ffmpeg/*
+          cargo build --locked --release -p rallycut-cli --features bundle
+          cargo build --release --manifest-path apps/desktop/Cargo.toml
+          cp target/release/rallycut"$EXT" "$PACKAGE/"
+          cp apps/desktop/target/release/rallycut-desktop"$EXT" "$PACKAGE/RallyCut-Desktop$EXT"
+          cp README.md media/FFmpeg-LICENSE.txt media/ffmpeg-commit.txt media/build-media.sh media/ffmpeg-source.tar.gz "$PACKAGE/"
+          cp apps/desktop/Cargo.lock "$PACKAGE/desktop-Cargo.lock"
+      - name: Process sample with embedded tools
+        run: |
+          mv .ffmpeg build-tools
+          "./$PACKAGE/rallycut$EXT" -i media/sample.mp4 -o check --threshold 1
+          test -s check/active-points.md
+          test -s check/sample_combined.mov
+          "./$PACKAGE/rallycut$EXT" -i media/sample.mp4 -o precise --fast --precise --threshold 1
+          test -s precise/sample_combined.mov
+      - name: Archive portable folder
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            powershell.exe -NoProfile -Command 'Compress-Archive -Path $env:PACKAGE -DestinationPath ($env:PACKAGE + ".zip")'
+            archive="$PACKAGE.zip"
+          else
+            tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
+            archive="$PACKAGE.tar.gz"
+          fi
+          mkdir artifacts
+          sha256sum "$archive" > artifacts/SHA256SUMS
+          mv "$archive" artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: artifacts/
+          if-no-files-found: error

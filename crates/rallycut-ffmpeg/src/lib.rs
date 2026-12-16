@@ -63,6 +63,11 @@ impl Media {
     }
     fn command(&self, name: &str) -> Command {
         let mut c = Command::new(self.dir.join(tool(name)));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x08000000);
+        }
         c.args(["-v", "error"]);
         if name == "ffmpeg" {
             c.args(["-nostdin", "-n"]);
