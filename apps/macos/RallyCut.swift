@@ -244,6 +244,7 @@ final class Model: ObservableObject {
     @Published var hovering = false
     @Published var advanced = false
     @Published var busy = false
+    @Published var exportPercent: Int?
     @Published var status = "Ready"
     @Published var failure: String?
     @Published var results: [URL] = []
@@ -321,11 +322,26 @@ final class Model: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             var tail = [String]()
             var total = 0
+            var pending = Data()
             while true {
                 let data = pipe.fileHandleForReading.availableData
-                if data.isEmpty { break }
-                for text in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
-                    let line = String(text)
+                if data.isEmpty && pending.isEmpty { break }
+                pending.append(data)
+                if data.isEmpty { pending.append(10) }
+                while let end = pending.firstIndex(of: 10) {
+                    let line = String(decoding: pending[..<end], as: UTF8.self)
+                    pending.removeSubrange(...end)
+                    if line.hasPrefix("Export: "), let marker = line.range(of: "% "),
+                       let percent = Int(line[..<marker.lowerBound].dropFirst(8)) {
+                        let stage = String(line[marker.upperBound...])
+                        DispatchQueue.main.async {
+                            if !self.stopping {
+                                self.exportPercent = percent
+                                self.status = stage
+                            }
+                        }
+                        continue
+                    }
                     tail.append(line)
                     if tail.count > 5 { tail.removeFirst() }
                     var message = line
@@ -334,13 +350,14 @@ final class Model: ObservableObject {
                         if count > 0 { message = "Found \(count) clips • Saving results…" }
                     }
                     let update = message
-                    DispatchQueue.main.async { if !self.stopping { self.status = update } }
+                    DispatchQueue.main.async { if !self.stopping { self.exportPercent = nil; self.status = update } }
                 }
             }
             process.waitUntilExit()
             let summary = tail.suffix(3).joined(separator: "\n")
             let count = total
             DispatchQueue.main.async {
+                self.exportPercent = nil
                 self.busy = false
                 self.task = nil
                 if self.stopping { self.status = "Stopped. Partial files may remain." }
@@ -440,8 +457,14 @@ struct Dashboard: View {
                     }.padding(.top, 10)
                 }
             }.disabled(model.busy || updates.installing)
+            if let percent = model.exportPercent {
+                HStack {
+                    ProgressView(value: Double(percent), total: 100).tint(accent)
+                    Text("\(percent)%").monospacedDigit()
+                }
+            }
             HStack(spacing: 10) {
-                if model.busy { ProgressView().controlSize(.small) }
+                if model.busy && model.exportPercent == nil { ProgressView().controlSize(.small) }
                 Text(model.status).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
                 Spacer()
                 if model.busy { Button("Stop") { model.stop() } }

@@ -1,5 +1,5 @@
 //! RGB24 reference frames, top-to-bottom, in displayed orientation.
-use crate::Hit;
+
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 180;
 pub const FRAME_BYTES: usize = WIDTH * HEIGHT * 3;
@@ -57,7 +57,7 @@ impl Court {
         Ok(gray)
     }
 }
-fn change(a: &[u8], b: &[u8]) -> f64 {
+fn noise_floor(a: &[u8], b: &[u8]) -> u8 {
     let mut hist = [0usize; 256];
     for (&x, &y) in a.iter().zip(b) {
         hist[x.abs_diff(y) as usize] += 1
@@ -72,26 +72,118 @@ fn change(a: &[u8], b: &[u8]) -> f64 {
             count > a.len() / 2
         })
         .unwrap_or(0);
-    let cutoff = (median * 4).clamp(24, 48);
-    hist[cutoff + 1..].iter().sum::<usize>() as f64 / a.len() as f64
+    (median * 4).clamp(24, 48) as u8
 }
 
-/// Samples on a 10 Hz presentation timeline, 200 ms apart.
-pub fn samples(time: f64) -> [usize; 3] {
-    let first = ((time - 0.2).max(0.) * 10.).round() as usize;
-    [first, first + 2, first + 4]
+pub const SAMPLE_COUNT: usize = 5;
+pub fn samples(time: f64) -> [usize; SAMPLE_COUNT] {
+    let first = ((time * 10.).round() as usize).saturating_sub(4);
+    std::array::from_fn(|i| first + 2 * i)
 }
-pub fn apply(hit: &mut Hit, frames: &[Vec<u8>]) {
-    if frames.len() < 2 {
-        return;
+
+impl Court {
+    /// Look for repeated movement in the same local patch. A loud sound
+    /// cannot override a static court or a whole-frame exposure change.
+    pub fn evidence(&self, frames: &[Vec<u8>]) -> Option<f64> {
+        const TILE: usize = 12;
+        let width = self.right - self.left;
+        let height = self.bottom - self.top;
+        if frames.len() < 3 || frames.iter().any(|frame| frame.len() != width * height) {
+            return None;
+        }
+        let cols = width.div_ceil(TILE);
+        let rows = height.div_ceil(TILE);
+        let mut previous = vec![0u16; (cols + 1) * (rows + 1)];
+        let mut current = previous.clone();
+        let mut best = 0;
+        for (index, pair) in frames.windows(2).enumerate() {
+            let (a, b) = (&pair[0], &pair[1]);
+            let cutoff = noise_floor(a, b);
+            current.fill(0);
+            let mut changed = 0;
+            // Four overlapping 24x24 windows avoid losing a player at a tile boundary.
+            for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+                if x.abs_diff(y) <= cutoff {
+                    continue;
+                }
+                changed += 1;
+                let cell = (i / width / TILE) * (cols + 1) + (i % width / TILE);
+                for offset in [0, 1, cols + 1, cols + 2] {
+                    current[cell + offset] += 1;
+                }
+            }
+            if changed * 5 > width * height {
+                previous.fill(0);
+                continue;
+            }
+            // A single flash can change two adjacent pairs. Require the
+            // outer frames to differ too (checked below).
+            for (cell, (now, before)) in current.iter_mut().zip(&previous).enumerate() {
+                // Reject scattered changes unless one window accounts for at least 1/8.
+                if usize::from(*now) * 8 < changed {
+                    *now = 0;
+                }
+                let strength = (*now).min(*before);
+                if strength < 20 || strength <= best {
+                    continue;
+                }
+                let left = (cell % (cols + 1) * TILE).saturating_sub(TILE);
+                let top = (cell / (cols + 1) * TILE).saturating_sub(TILE);
+                let mut persistent = 0;
+                for row in top..((cell / (cols + 1) + 1) * TILE).min(height) {
+                    for col in left..((cell % (cols + 1) + 1) * TILE).min(width) {
+                        let i = row * width + col;
+                        if frames[index - 1][i].abs_diff(b[i]) > cutoff {
+                            persistent += 1;
+                        }
+                    }
+                }
+                if persistent >= 16 {
+                    best = strength;
+                }
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
+        match best {
+            0..=19 => None,
+            20..=49 => Some(1.),
+            _ => Some(3.),
+        }
     }
-    let amount = frames
-        .windows(2)
-        .map(|w| change(&w[0], &w[1]))
-        .fold(0., f64::max);
-    hit.score += if (0.003..=0.2).contains(&amount) {
-        1.
-    } else {
-        -2.
-    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(x: usize, y: usize) -> Vec<u8> {
+        let mut rgb = vec![0; FRAME_BYTES];
+        for row in y..y + 16 {
+            let start = (row * WIDTH + x) * 3;
+            rgb[start..start + 24].fill(200);
+        }
+        Court::default().grayscale(&rgb).unwrap()
+    }
+
+    #[test]
+    fn sustained_movement_must_be_inside_court() {
+        let court = Court::default();
+        let sequence = |y| [116, 120, 124, 128, 132].map(|x| scene(x, y));
+        assert_eq!(court.evidence(&sequence(90)), Some(3.));
+        assert_eq!(court.evidence(&sequence(10)), None);
+        assert_eq!(court.evidence(&sequence(90)[..2]), None);
+    }
+
+    #[test]
+    fn still_frames_and_transient_changes_are_rejected() {
+        let court = Court::default();
+        let still = scene(110, 90);
+        let mut frames = vec![still.clone(); 5];
+        assert_eq!(court.evidence(&frames), None);
+        frames[2] = scene(116, 90);
+        assert_eq!(court.evidence(&frames), None);
+        frames[2].fill(255);
+        frames[3].fill(100);
+        assert_eq!(court.evidence(&frames), None);
+    }
 }

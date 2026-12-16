@@ -51,7 +51,12 @@ The root `./rallycut` shell launcher prefers that binary when present.
 ## Motion detection
 
 The desktop adapter streams one video pass at 10 frames per second. For each
-possible strike, the core compares three samples spaced 200 ms apart. The
+possible strike, the core checks up to five frames spaced 200 ms apart.
+It requires movement in the same local area across consecutive intervals.
+Strong movement can confirm quieter hits. Sound alone cannot qualify a hit
+unless you select Fast mode. This is a motion check, not player tracking.
+Walking inside the selected area can still trigger clips, and distant or
+subtle swings may be missed. The
 default area spans roughly 4–96% of frame width and 36–85% of frame height.
 To narrow the area, pass left, top, width and height as percentages of the
 displayed frame. For example, to check the center 80% of the width and the

@@ -223,12 +223,15 @@ fn run() -> Result<()> {
         }
     }
     let media = Media::new()?;
+    let recordings: usize = batches.values().map(|files| files.len()).sum();
+    let mut recording = 0;
     for (out, files) in batches {
         fs::create_dir_all(&out)?;
         let mut md = report(&out)?;
         writeln!(md,"# Estimated tennis highlights\n\nTimes include preparation and follow-through. Contacts are estimates.\n")?;
         for f in files {
             let name = f.file_name().unwrap().to_string_lossy();
+            recording += 1;
             println!("Analyzing {name}...");
             let rallies = media.detect(&f, opt.threshold, opt.fast, opt.court)?;
             let cuts: Vec<Cut> = if opt.precise || opt.timestamps || rallies.is_empty() {
@@ -264,7 +267,16 @@ fn run() -> Result<()> {
                     dest.push(stem(&f));
                     fs::create_dir(&dest)?
                 }
-                media.export(&f, &dest, &cuts, opt.split, opt.precise)?;
+                media.export(
+                    &f,
+                    &dest,
+                    &cuts,
+                    opt.split,
+                    opt.precise,
+                    |percent, stage| {
+                        println!("Export: {percent}% Recording {recording}/{recordings} • {stage}");
+                    },
+                )?;
             }
         }
     }

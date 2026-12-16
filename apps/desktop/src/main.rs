@@ -50,6 +50,7 @@ struct Job {
     messages: Receiver<String>,
     errors: Option<thread::JoinHandle<String>>,
     count: usize,
+    progress: Option<u8>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -211,6 +212,7 @@ impl App {
             messages,
             errors: Some(errors),
             count: 0,
+            progress: None,
         });
         self.status = "Opening recordings…".into();
         Ok(())
@@ -233,7 +235,15 @@ impl App {
                             .and_then(|n| n.parse::<usize>().ok())
                             .unwrap_or(0);
                     }
-                    self.status = line;
+                    job.progress = line
+                        .strip_prefix("Export: ")
+                        .and_then(|text| text.split_once("% "))
+                        .and_then(|(pct, _)| pct.parse().ok());
+                    self.status = if job.progress.is_some() {
+                        line.split_once("% ").unwrap().1.to_owned()
+                    } else {
+                        line
+                    };
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => break,
@@ -544,13 +554,23 @@ impl eframe::App for App {
                         });
                     });
                     ui.add_space(8.);
+                    let progress = self.job.as_ref().and_then(|job| job.progress);
+                    if let Some(percent) = progress {
+                        ui.add(
+                            egui::ProgressBar::new(percent as f32 / 100.)
+                                .text(format!("{percent}%"))
+                                .fill(accent),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if busy {
                             if ui.button("Stop").clicked() {
                                 self.job = None;
                                 self.status = "Stopped. Partial files may remain.".into();
                             }
-                            ui.spinner();
+                            if progress.is_none() {
+                                ui.spinner();
+                            }
                         } else {
                             let process = egui::Button::new(
                                 RichText::new("Process")

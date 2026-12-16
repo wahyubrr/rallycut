@@ -5,7 +5,7 @@ use rallycut_core::{
 };
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -24,6 +24,30 @@ fn output(cmd: &mut Command) -> Result<Vec<u8>> {
         return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
     }
     Ok(result.stdout)
+}
+// Drain progress continuously, keeping diagnostics separate even on long encodes.
+fn render(cmd: &mut Command, mut tick: impl FnMut(f64)) -> Result<()> {
+    let mut errors = tempfile::tempfile()?;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(errors.try_clone()?)
+        .spawn()?;
+    let stream = BufReader::new(child.stdout.take().unwrap());
+    for line in stream.lines().map_while(std::result::Result::ok) {
+        if let Some(us) = line
+            .strip_prefix("out_time_us=")
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            tick(us as f64 / 1_000_000.);
+        }
+    }
+    if !child.wait()?.success() {
+        errors.rewind()?;
+        let mut bytes = Vec::new();
+        errors.read_to_end(&mut bytes)?;
+        return Err(format!("Export failed: {}", String::from_utf8_lossy(&bytes)).into());
+    }
+    Ok(())
 }
 impl Media {
     #[cfg(feature = "bundle")]
@@ -121,16 +145,17 @@ impl Media {
         if !child.wait()?.success() || (duration - detector.seconds()).abs() > 1. {
             return Err("Audio decoding failed or audio duration differs from video".into());
         }
-        let mut hits = detector.candidates(threshold);
+        let mut hits = detector.candidates(if fast { threshold } else { threshold - 2. });
         if !fast && !hits.is_empty() {
             self.motion(path, &mut hits, court)?;
         }
         Ok(group(hits, threshold, duration))
     }
 
-    fn motion(&self, path: &Path, hits: &mut [Hit], court: Court) -> Result<()> {
+    fn motion(&self, path: &Path, hits: &mut Vec<Hit>, court: Court) -> Result<()> {
         // FFmpeg samples presentation timestamps, including variable-rate video.
         // Keep only the requested frames, reusing overlaps between nearby hits.
+        let mut evidence = vec![None; hits.len()];
         let mut wanted = std::collections::BTreeMap::new();
         for (i, hit) in hits.iter().enumerate() {
             for index in motion::samples(hit.time) {
@@ -173,8 +198,8 @@ impl Media {
                 for i in indices {
                     let frames = pending.entry(i).or_default();
                     frames.push(court.grayscale(&frame)?);
-                    if frames.len() == 3 {
-                        motion::apply(&mut hits[i], frames);
+                    if frames.len() == motion::SAMPLE_COUNT {
+                        evidence[i] = court.evidence(frames);
                         pending.remove(&i);
                     }
                 }
@@ -185,8 +210,17 @@ impl Media {
             return Err("Video decoding failed".into());
         }
         for (i, frames) in pending {
-            motion::apply(&mut hits[i], &frames)
+            evidence[i] = court.evidence(&frames);
         }
+        let mut scores = evidence.into_iter();
+        hits.retain_mut(|hit| {
+            if let Some(Some(bonus)) = scores.next() {
+                hit.score += bonus;
+                true
+            } else {
+                false
+            }
+        });
         Ok(())
     }
     pub fn align(&self, path: &Path, clips: Vec<Rally>) -> Result<Vec<Cut>> {
@@ -244,7 +278,23 @@ impl Media {
         cuts: &[Cut],
         split: bool,
         precise: bool,
+        mut progress: impl FnMut(u8, &str),
     ) -> Result<()> {
+        let total: f64 = cuts.iter().map(|c| c.rally.end - c.rally.start).sum();
+        let mut done = 0.;
+        // Reserve the final tenth for concatenation. Only a successful exit reports 100%.
+        let clip_share = if split { 100. } else { 90. };
+        let mut last = 0;
+        let mut label = String::new();
+        let mut report = |value: f64, stage: &str| {
+            let percent = (value.clamp(0., 99.) as u8).max(last);
+            if percent > last || label != stage {
+                progress(percent, stage);
+                last = percent;
+                label.clear();
+                label.push_str(stage);
+            }
+        };
         let tmp = tempfile::tempdir_in(dest)?;
         let mut list = String::new();
         let x264 = precise
@@ -265,7 +315,8 @@ impl Media {
                 tmp.path().join(&name)
             };
             let mut cmd = self.command("ffmpeg");
-            cmd.arg("-ss")
+            cmd.args(["-progress", "pipe:1"])
+                .arg("-ss")
                 .arg(format!("{:.6}", r.start))
                 .arg("-i")
                 .arg(path)
@@ -293,20 +344,29 @@ impl Media {
                     .unwrap_or_else(|| drop.into());
                 cmd.args(["-c", "copy", "-bsf:v", &filter, "-bsf:a", drop]);
             }
-            output(cmd.arg(target))?;
+            let stage = format!("Exporting clip {} of {}", i + 1, cuts.len());
+            let duration = r.end - r.start;
+            report(clip_share * done / total, &stage);
+            render(cmd.arg(target), |seconds| {
+                report(clip_share * (done + seconds.min(duration)) / total, &stage);
+            })?;
+            done += duration;
             list.push_str(&format!("file '{name}'\n"));
         }
         if !split {
             let manifest = tmp.path().join("parts.txt");
             fs::File::create(&manifest)?.write_all(list.as_bytes())?;
-            output(
+            report(90., "Joining clips");
+            render(
                 self.command("ffmpeg")
-                    .args(["-f", "concat", "-safe", "1", "-i"])
+                    .args(["-progress", "pipe:1", "-f", "concat", "-safe", "1", "-i"])
                     .arg(manifest)
                     .args(["-c", "copy"])
                     .arg(dest.join(format!("{stem}_combined.mov"))),
+                |seconds| report(90. + 10. * seconds / total, "Joining clips"),
             )?;
         }
+        progress(100, "Export complete");
         Ok(())
     }
 }
