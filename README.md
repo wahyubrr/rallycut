@@ -123,10 +123,11 @@ process a synthetic video, and upload the following workflow artifacts.
 
 | Artifact | Contents |
 | --- | --- |
-| RallyCut-windows-x64 | Portable ZIP and SHA256SUMS |
-| RallyCut-linux-x64 | Portable tar.gz and SHA256SUMS |
+| RallyCut-windows-x64.zip | Windows desktop app and CLI |
+| RallyCut-linux-x64.tar.gz | Linux desktop app and CLI |
 
-Download the artifact and extract its outer ZIP to find the portable archive.
+Download the archive for your platform and extract it once. The SHA-256
+checksum for each archive appears in the workflow run summary.
 The workflow does not publish releases. Preview builds include FFmpeg source,
 its build script and LGPL license. They use the MPEG-4 Part 2 encoder for
 precise cuts. Review notices and licenses for all dependencies before distribution.

@@ -87,6 +87,7 @@ jobs:
           "./$PACKAGE/rallycut$EXT" -i media/sample.mp4 -o precise --fast --precise --threshold 1
           test -s precise/sample_combined.mov
       - name: Archive portable folder
+        id: package
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             powershell.exe -NoProfile -Command 'Compress-Archive -Path $env:PACKAGE -DestinationPath ($env:PACKAGE + ".zip")'
@@ -95,11 +96,11 @@ jobs:
             tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
             archive="$PACKAGE.tar.gz"
           fi
-          mkdir artifacts
-          sha256sum "$archive" > artifacts/SHA256SUMS
-          mv "$archive" artifacts/
-      - uses: actions/upload-artifact@v4
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "### SHA-256" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "$archive" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.PACKAGE }}
-          path: artifacts/
+          path: ${{ steps.package.outputs.archive }}
+          archive: false
           if-no-files-found: error
