@@ -1,0 +1,15 @@
+[package]
+name = "rallycut-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rallycut"
+path = "src/main.rs"
+
+[features]
+bundle = ["rallycut-ffmpeg/bundle"]
+
+[dependencies]
+rallycut-core = { path = "../rallycut-core" }
+rallycut-ffmpeg = { path = "../rallycut-ffmpeg" }

@@ -1,0 +1,4 @@
+[package]
+name = "rallycut-core"
+version.workspace = true
+edition.workspace = true

@@ -1,0 +1,270 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+private let lime = Color(red: 0.80, green: 0.97, blue: 0.35)
+private let ink = Color(red: 0.045, green: 0.12, blue: 0.125)
+
+@main
+struct RallyCutApp: App {
+    @NSApplicationDelegateAdaptor(Delegate.self) var delegate
+    var body: some Scene {
+        Window("RallyCut", id: "main") {
+            Dashboard()
+        }
+        .windowResizability(.contentSize)
+        .windowStyle(.hiddenTitleBar)
+    }
+}
+
+class Delegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+enum Mode: String, CaseIterable {
+    case combined = "Combined video", split = "Separate clips", report = "Timestamps only"
+    var detail: String {
+        switch self {
+        case .combined: return "One highlight video per recording and a Markdown report."
+        case .split: return "A folder of clips per recording and a Markdown report."
+        case .report: return "A Markdown report with estimated start and end times."
+        }
+    }
+}
+
+@MainActor
+final class Model: ObservableObject {
+    @Published var sources: [URL] = []
+    @Published var destination: URL?
+    @Published var mode = Mode.combined
+    @Published var fast = false
+    @Published var precise = false
+    @Published var threshold = 9.0
+    @Published var court = ""
+    @Published var hovering = false
+    @Published var advanced = false
+    @Published var busy = false
+    @Published var status = "Ready"
+    @Published var failure: String?
+    @Published var results: [URL] = []
+    private var task: Process?
+    private var stopping = false
+    var folders: [URL] {
+        if let destination { return [destination] }
+        return Array(Set(sources.map {
+            ($0.hasDirectoryPath ? $0 : $0.deletingLastPathComponent()).appendingPathComponent("output", isDirectory: true)
+        })).sorted { $0.path < $1.path }
+    }
+    var selectionTitle: String {
+        if sources.isEmpty { return "Drop videos or folders here" }
+        if sources.count == 1 { return sources[0].lastPathComponent }
+        return "\(sources.count) items selected"
+    }
+    func reset() { failure = nil; results = []; status = "Ready" }
+    enum Selection { case videos, folders, output }
+    func choose(_ kind: Selection) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = kind != .videos
+        panel.canChooseFiles = kind == .videos
+        panel.allowsMultipleSelection = kind != .output
+        panel.canCreateDirectories = kind == .output
+        panel.prompt = kind == .output ? "Save here" : "Select"
+        if kind == .videos { panel.allowedContentTypes = [.quickTimeMovie, .mpeg4Movie] }
+        guard panel.runModal() == .OK else { return }
+        if kind == .output { reset(); destination = panel.url }
+        else { receive(panel.urls) }
+    }
+    @discardableResult func receive(_ urls: [URL]) -> Bool {
+        guard !busy, !urls.isEmpty else { return false }
+        let paths = urls.map { URL(fileURLWithPath: $0.path) }
+        guard urls.allSatisfy({ $0.isFileURL }), paths.allSatisfy({
+            $0.hasDirectoryPath || ["mov","mp4"].contains($0.pathExtension.lowercased())
+        }) else {
+            failure = "Choose MOV or MP4 videos, or folders of recordings."; return false
+        }
+        reset()
+        sources = paths.filter { item in
+            item.hasDirectoryPath || !paths.contains(where: { $0.hasDirectoryPath && $0.path == item.deletingLastPathComponent().path })
+        }
+        return true
+    }
+    func stop() {
+        guard let task, task.isRunning else { return }
+        stopping = true
+        status = "Stopping…"
+        task.terminate()
+    }
+    func start() {
+        guard !busy, !sources.isEmpty else { return }
+        let outputFolders = folders
+        reset()
+        let process = Process()
+        process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/rallycut")
+        var args = sources.flatMap { ["-i", $0.path] }
+        if let destination { args += ["-o", destination.path] }
+        args += ["--threshold", String(Int(threshold))]
+        if fast { args.append("--fast") }
+        if mode == .report { args.append("--timestamp-only") }
+        if mode == .split { args.append("--split") }
+        if precise && mode != .report { args.append("--precise") }
+        if !fast && !court.isEmpty { args += ["--court",court] }
+        process.arguments = args
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.standardInput = FileHandle.nullDevice
+        stopping = false
+        do { try process.run() } catch { failure = error.localizedDescription; return }
+        busy = true
+        task = process
+        status = "Opening recording…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var tail = [String]()
+            var total = 0
+            while true {
+                let data = pipe.fileHandleForReading.availableData
+                if data.isEmpty { break }
+                for text in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) {
+                    let line = String(text)
+                    tail.append(line)
+                    if tail.count > 5 { tail.removeFirst() }
+                    var message = line
+                    if line.hasSuffix(" clips"), let count = Int(line.split(separator: " ").dropLast().last ?? "") {
+                        total += count
+                        if count > 0 { message = "Found \(count) clips • Saving results…" }
+                    }
+                    let update = message
+                    DispatchQueue.main.async { if !self.stopping { self.status = update } }
+                }
+            }
+            process.waitUntilExit()
+            let summary = tail.suffix(3).joined(separator: "\n")
+            let count = total
+            DispatchQueue.main.async {
+                self.busy = false
+                self.task = nil
+                if self.stopping { self.status = "Stopped. Partial files may remain." }
+                else if process.terminationStatus == 0 {
+                    self.results = outputFolders
+                    self.status = count == 0 ? "No rallies detected. Report saved." : "\(count) clips identified • Saved"
+                } else {
+                    self.status = "Processing failed"
+                    self.failure = summary.isEmpty ? "The processing engine stopped unexpectedly." : summary
+                }
+            }
+        }
+    }
+}
+
+struct Dashboard: View {
+    @StateObject private var model = Model()
+    @AppStorage("appearance") private var appearance = "System"
+    private func applyAppearance(_ choice: String) {
+        // Clearing the AppKit override restores live system appearance changes.
+        switch choice {
+        case "Light": NSApp.appearance = NSAppearance(named: .aqua)
+        case "Dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: NSApp.appearance = nil
+        }
+    }
+    @Environment(\.colorScheme) private var scheme
+    private var dark: Bool { scheme == .dark }
+    private var accent: Color { dark ? lime : Color(red: 0.02, green: 0.39, blue: 0.29) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 12) {
+                Image("TennisBall").renderingMode(.template).resizable().frame(width: 34, height: 34).foregroundStyle(accent)
+                Text("RallyCut").font(.system(size: 29, weight: .bold, design: .rounded))
+                Spacer()
+                Picker("Appearance", selection: $appearance) {
+                    ForEach(["System","Light","Dark"], id: \.self) { Text($0).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 205).help("Appearance")
+            }
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(spacing: 10) {
+                    Image(systemName: model.sources.isEmpty ? "square.and.arrow.down" : "film")
+                        .font(.system(size: 24)).foregroundStyle(accent)
+                    Text(model.selectionTitle).font(.headline).lineLimit(1).truncationMode(.middle)
+                    if !model.sources.isEmpty {
+                        Text(model.sources.map(\.lastPathComponent).joined(separator: "  •  "))
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            .help(model.sources.map(\.path).joined(separator: "\n"))
+                    }
+                    HStack {
+                        Button("Choose Videos…") { model.choose(.videos) }
+                        Button("Choose Folder…") { model.choose(.folders) }
+                    }
+                }.padding(.horizontal).frame(maxWidth: .infinity).frame(height: 152)
+                .background(accent.opacity(model.hovering ? 0.15 : 0.045), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(accent.opacity(0.5),style: StrokeStyle(lineWidth: 1,dash: [6,5])).allowsHitTesting(false))
+                .contentShape(Rectangle())
+                .dropDestination(for: URL.self) { urls, _ in
+                    model.receive(urls)
+                } isTargeted: { model.hovering = $0 }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Export").font(.headline)
+                    Picker("Export", selection: $model.mode) {
+                        ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.labelsHidden().pickerStyle(.segmented)
+                    Text(model.mode.detail).foregroundStyle(.secondary).font(.callout)
+                }
+                HStack {
+                    Image(systemName: "folder").foregroundStyle(accent)
+                    Text(model.folders.count > 1 ? "Output folder in each input directory" : (model.folders.first?.path ?? "Output folder beside the recording")).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if model.destination != nil {
+                        Button("Reset") { model.destination = nil; model.reset() }
+                    }
+                    Button("Change…") { model.choose(.output) }
+                }
+                Divider()
+                DisclosureGroup("Detection and quality", isExpanded: $model.advanced) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("Fast mode • Use audio only", isOn: $model.fast)
+                        Toggle("Precise cuts • Re-encode video and audio", isOn: $model.precise).disabled(model.mode == .report)
+                        HStack {
+                            Text("Detection threshold")
+                            Slider(value: $model.threshold, in: 3...25, step: 1)
+                            Text("\(Int(model.threshold))").monospacedDigit()
+                        }.help("Raise the threshold to reduce false hits. Default 9.")
+                        HStack {
+                            Text("Court area (%)")
+                            TextField("Default • or left, top, width, height", text: $model.court)
+                        }.disabled(model.fast)
+                    }.padding(.top, 10)
+                }
+            }.disabled(model.busy)
+            HStack(spacing: 10) {
+                if model.busy { ProgressView().controlSize(.small) }
+                Text(model.status).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                Spacer()
+                if model.busy { Button("Stop") { model.stop() } }
+                else {
+                    if model.results.count > 1 {
+                        Menu("Open folder") {
+                            ForEach(model.results, id: \.self) { url in
+                                Button(url.path) { NSWorkspace.shared.open(url) }
+                            }
+                        }
+                    } else if let folder = model.results.first {
+                        Button("Open folder") { NSWorkspace.shared.open(folder) }
+                    }
+                    Button("Process") { model.start() }.keyboardShortcut(.defaultAction)
+                        .disabled(model.sources.isEmpty).tint(accent).foregroundStyle(dark ? ink : Color.white).buttonStyle(.borderedProminent)
+                }
+            }.controlSize(.large)
+        }
+        .padding(28).padding(.top, 12).frame(width: 588)
+        .background(LinearGradient(colors: dark ? [ink,Color(white: 0.085)] : [Color(red: 0.93, green: 0.98, blue: 0.95),Color.white], startPoint: .topLeading, endPoint: .bottomTrailing))
+        .onAppear { applyAppearance(appearance) }
+        .onChange(of: appearance) { choice in applyAppearance(choice) }
+        .alert("RallyCut", isPresented: Binding(get:{model.failure != nil}, set:{if !$0 {model.failure = nil}})) {
+            Button("OK") { model.failure = nil }
+        } message: { Text(model.failure ?? "") }
+    }
+}

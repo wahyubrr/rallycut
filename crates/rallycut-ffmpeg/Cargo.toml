@@ -1,0 +1,11 @@
+[package]
+name = "rallycut-ffmpeg"
+version.workspace = true
+edition.workspace = true
+
+[features]
+bundle = []
+
+[dependencies]
+rallycut-core = { path = "../rallycut-core" }
+tempfile = "3.26"

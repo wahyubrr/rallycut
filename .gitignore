@@ -1,0 +1,25 @@
+# Local recordings and generated results
+/input/
+/raw/
+/output/
+/results/
+/tennis-results/
+*.[mM][oO][vV]
+*.[mM][pP]4
+active-points.md
+active-points-*.md
+
+# Local media tools and builds
+/.ffmpeg/
+/build/
+/bin/
+
+# Local settings and logs
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+
+/target/

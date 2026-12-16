@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+project=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+if [ -x "$project/bin/rallycut" ]; then
+    exec "$project/bin/rallycut" "$@"
+fi
+exec cargo run --quiet --locked --release --manifest-path "$project/Cargo.toml" -p rallycut-cli -- "$@"

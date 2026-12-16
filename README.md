@@ -1,0 +1,102 @@
+# RallyCut
+
+RallyCut finds likely tennis rallies from sound and motion. It writes a Markdown
+report and one combined MOV per recording. Detection is approximate. A loud
+bounce or another court can trigger a clip.
+
+## macOS app
+
+Open `bin/RallyCut.app` in Finder, or unzip the macOS archive and drag
+RallyCut into Applications. Select **Choose Videos** or **Choose Folder**.
+Use Command-click for multiple items or drop videos and folders together
+into the window. Each new selection replaces the previous selection.
+The appearance picker remembers **System**, **Light**, or **Dark**.
+Select an export mode and click **Process**. Click **Open folder** after
+processing to see the results. The default destination is an `output`
+folder beside the selected recording or inside the selected directory.
+
+The native SwiftUI window runs the bundled Rust engine locally. To rebuild
+on macOS with Xcode command line tools, Cargo and the matching media tools
+in `.ffmpeg/`, run `./packaging/macos-app.sh`. It creates the app and ZIP in
+`bin/`. These local builds are ad hoc signed and have not been notarized.
+
+## Use the standalone executable
+
+On Apple Silicon, run the bundled Rust executable from the project folder.
+You can also copy `bin/rallycut` elsewhere and run it directly.
+The root `./rallycut` shell launcher prefers that binary when present.
+
+```sh
+./bin/rallycut -h
+./bin/rallycut -i videos
+./bin/rallycut -i match.mov -o clips --split
+./bin/rallycut -i videos --fast --timestamp-only
+./bin/rallycut -i match.mov -o precise --precise
+```
+
+- `-i` / `--input` accepts a file or directory. Repeat for multiple inputs.
+  Directory scans include top-level MOV and MP4 files and skip combined exports.
+- `-o` / `--output` selects a destination. By default each input folder gets
+  its own `output/`. A recording named `match.mov` produces
+  `output/match_combined.mov` and `output/active-points.md`. Existing videos
+  are protected. Later reports get numbered filenames.
+- `--split` puts individual clips in a folder per recording.
+- `--timestamp-only` reports estimated times before keyframe alignment.
+- `--fast` skips motion checks. Raise `--threshold` above 9 to filter more sounds.
+- Default exports copy the first video and audio streams, expand cuts to
+  keyframe groups and merge overlaps. `--precise` re-encodes to H.264
+  (MPEG-4 fallback) and AAC. This may reduce quality or change HDR appearance.
+
+## Motion detection
+
+The desktop adapter streams one video pass at 10 frames per second. For each
+possible strike, the core compares three samples spaced 200 ms apart. The
+default area spans roughly 4–96% of frame width and 36–85% of frame height.
+To narrow the area, pass left, top, width and height as percentages of the
+displayed frame. For example, to check the center 80% of the width and the
+bottom half of the frame, run
+
+```sh
+./rallycut -i match.mov --court 10,50,80,50
+```
+
+The Rust core converts RGB to grayscale and raises the pixel difference
+threshold when the background is noisy. A full video pass can be slower
+than seeking for sparse strikes. Use `--fast` to skip video analysis.
+
+## Build from source
+
+Use a current stable Rust toolchain with Cargo. Run these commands on the
+target OS and architecture. The normal build uses FFmpeg and FFprobe from
+the project's `.ffmpeg/` folder or PATH.
+
+```sh
+cargo build --locked --release -p rallycut-cli
+./target/release/rallycut --help
+```
+
+To produce one executable, place matching ffmpeg and ffprobe binaries
+(with .exe on Windows) and their required shared libraries in `.ffmpeg/`.
+Prefer self-contained media tools. Only use trusted files you can redistribute.
+
+```sh
+cargo build --locked --release -p rallycut-cli --features bundle
+mkdir -p bin
+cp target/release/rallycut bin/rallycut
+```
+
+On Windows the build produces `target/release/rallycut.exe`. Bundled builds
+extract media tools into a temporary directory for each processing run.
+Help and version commands skip extraction. The temporary directory is cleaned
+up on normal exit. Review third-party licenses, signing and notarization before
+publishing. The local build is for development.
+
+## Workspace
+
+- `rallycut-core` accepts 48 kHz mono PCM chunks and 320 × 180
+  RGB24 frames. It computes spectral energy, adaptive peaks, motion scores and
+  rally boundaries without filesystem, CLI or FFmpeg dependencies.
+- `rallycut-ffmpeg` supplies desktop decoding, keyframe alignment and exports.
+- `rallycut-cli` handles arguments, directories and Markdown output.
+
+The core is ready for native adapters. Swift and Kotlin bindings are pending.
