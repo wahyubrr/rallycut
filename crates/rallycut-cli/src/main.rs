@@ -1,3 +1,4 @@
+mod updates;
 use rallycut_core::motion::Court;
 use rallycut_ffmpeg::{Cut, Media};
 use std::{
@@ -18,6 +19,7 @@ Usage: rallycut [OPTIONS] [FILE_OR_DIRECTORY ...]
       --court X,Y,W,H   Court rectangle in percent of displayed frame (left,top,width,height)
       --threshold N     Detection threshold (default 9). Higher filters more hits.
       --precise         Re-encode for tighter cuts instead of stream copying
+      --check-updates   Check GitHub for compatible releases (JSON). Add --beta for previews.
   -V, --version         Print version
   -h, --help            Print help
 
@@ -92,6 +94,14 @@ fn report(out: &Path) -> io::Result<fs::File> {
     unreachable!()
 }
 fn run() -> Result<()> {
+    let flags: Vec<_> = env::args_os().skip(1).collect();
+    if flags.first().is_some_and(|f| f == "--check-updates") {
+        return match flags.as_slice() {
+            [_] => updates::check(false),
+            [_, beta] if beta == "--beta" => updates::check(true),
+            _ => Err("Expected --check-updates [--beta]".into()),
+        };
+    }
     let mut opt = Options {
         threshold: 9.,
         ..Options::default()

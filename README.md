@@ -146,3 +146,24 @@ cargo build --release --manifest-path apps/desktop/Cargo.toml
 Copy `target/release/rallycut` and
 `apps/desktop/target/release/rallycut-desktop` into one folder. Both filenames
 end in .exe on Windows. Launch the desktop executable from that folder.
+
+## Check for updates
+
+Open **About RallyCut** on macOS or **About** on Windows and Linux.
+Choose **Stable** for published stable builds or **Stable + beta** to
+include GitHub prereleases, then click **Check for Updates**. The check
+shows the latest compatible version, release notes and a GitHub link.
+Download and install the replacement manually.
+
+**Check GitHub on startup** is off by default. Enabling it checks once per
+launch and shows a notice when a newer compatible release is available.
+Only a request for public release metadata is sent. Recordings, filenames
+and detection results stay on the device.
+
+The CLI exposes the same information as JSON with `rallycut --check-updates`
+or `rallycut --check-updates --beta`. The checker examines the 100 most
+recent releases, ignores drafts, and compares semantic version tags such as
+`v0.2.0`. Attach a matching ZIP, DMG or tar.gz to the GitHub release with
+the OS and architecture in its name, such as `RallyCut-v0.2.0-macos-arm64.zip`,
+`RallyCut-v0.2.0-windows-x64.zip` or `RallyCut-v0.2.0-linux-x64.tar.gz`.
+CI artifacts alone are not visible to the updater.

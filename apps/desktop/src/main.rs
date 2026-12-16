@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod updates;
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
     collections::BTreeSet,
@@ -69,6 +70,7 @@ struct App {
     status: String,
     results: BTreeSet<PathBuf>,
     theme: egui::ThemePreference,
+    updates: updates::Updates,
     about: bool,
 }
 impl Default for App {
@@ -86,6 +88,7 @@ impl Default for App {
             job: None,
             status: "Ready".into(),
             results: BTreeSet::new(),
+            updates: Default::default(),
             about: false,
         }
     }
@@ -238,6 +241,9 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.updates.save(storage);
+    }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
         let busy = self.job.is_some();
@@ -285,6 +291,7 @@ impl eframe::App for App {
                     });
                 });
                 ui.separator();
+                self.updates.notify(ui, &mut self.about);
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(10.);
@@ -408,6 +415,7 @@ impl eframe::App for App {
                 ui.heading(concat!("RallyCut ", env!("CARGO_PKG_VERSION")));
                 ui.label("Created by Wahyu Berlianto");
                 ui.hyperlink("https://github.com/wahyubrr/rallycut");
+                self.updates.show(ui);
             });
     }
 }
@@ -420,5 +428,14 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([460., 440.]),
         ..Default::default()
     };
-    eframe::run_native("RallyCut", native, Box::new(|_| Ok(Box::<App>::default())))
+    eframe::run_native(
+        "RallyCut",
+        native,
+        Box::new(|cc| {
+            Ok(Box::new(App {
+                updates: updates::Updates::load(cc.storage),
+                ..Default::default()
+            }))
+        }),
+    )
 }

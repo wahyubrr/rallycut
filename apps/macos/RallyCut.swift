@@ -27,19 +27,91 @@ struct TennisMark: View {
     }
 }
 
+struct ReleaseInfo: Decodable {
+    let available: Bool
+    let version: String
+    let notes: String
+    let url: URL
+}
+
+@MainActor
+final class UpdateModel: ObservableObject {
+    @Published var automatic = UserDefaults.standard.bool(forKey: "automaticUpdates") {
+        didSet { UserDefaults.standard.set(automatic, forKey: "automaticUpdates") }
+    }
+    @Published var beta = UserDefaults.standard.bool(forKey: "includePreviews") {
+        didSet {
+            UserDefaults.standard.set(beta, forKey: "includePreviews")
+            release = nil
+            message = ""
+        }
+    }
+    @Published var release: ReleaseInfo?
+    @Published var message = ""
+    @Published var checking = false
+    private var started = false
+
+    func onLaunch() {
+        guard !started else { return }
+        started = true
+        if automatic { check() }
+    }
+    func check() {
+        guard !checking else { return }
+        checking = true
+        release = nil
+        message = "Checking GitHub…"
+        let arguments = beta ? ["--check-updates", "--beta"] : ["--check-updates"]
+        DispatchQueue.global(qos: .utility).async {
+            let process = Process()
+            process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/rallycut")
+            process.arguments = arguments
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            do {
+                try process.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                guard process.terminationStatus == 0 else {
+                    let error = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    DispatchQueue.main.async {
+                        self.checking = false
+                        self.message = error.isEmpty ? "Could not check for updates." : error
+                    }
+                    return
+                }
+                let info = try JSONDecoder().decode(ReleaseInfo.self, from: data)
+                DispatchQueue.main.async {
+                    self.checking = false
+                    self.release = info
+                    if info.version.isEmpty { self.message = "No compatible release on this channel." }
+                    else { self.message = info.available ? "Version \(info.version) available" : "RallyCut is up to date." }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.checking = false
+                    self.message = "Update check failed. Please try again."
+                }
+            }
+        }
+    }
+}
+
 @main
 struct RallyCutApp: App {
+    @StateObject private var updates = UpdateModel()
     @NSApplicationDelegateAdaptor(Delegate.self) var delegate
     var body: some Scene {
         Window("RallyCut", id: "main") {
-            Dashboard()
+            Dashboard().environmentObject(updates).onAppear { updates.onLaunch() }
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
         .commands { AboutCommands() }
 
         Window("About RallyCut", id: "about") {
-            AboutView()
+            AboutView().environmentObject(updates)
         }
         .windowResizability(.contentSize)
     }
@@ -55,6 +127,7 @@ struct AboutCommands: Commands {
 }
 
 struct AboutView: View {
+    @EnvironmentObject private var updates: UpdateModel
     private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     private let repository = URL(string: "https://github.com/wahyubrr/rallycut")!
 
@@ -69,6 +142,25 @@ struct AboutView: View {
             Divider().padding(.vertical, 6)
             Text("Created by Wahyu Berlianto").font(.headline)
             Link("github.com/wahyubrr/rallycut", destination: repository)
+            Divider().padding(.vertical, 5)
+            Picker("Channel", selection: $updates.beta) {
+                Text("Stable").tag(false)
+                Text("Stable + beta").tag(true)
+            }.pickerStyle(.segmented).disabled(updates.checking)
+            Toggle("Check GitHub on startup", isOn: $updates.automatic)
+            Button("Check for Updates") { updates.check() }.disabled(updates.checking)
+            if !updates.message.isEmpty {
+                Text(updates.message).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            }
+            if let release = updates.release {
+                if !release.notes.isEmpty {
+                    ScrollView {
+                        Text(verbatim: release.notes).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }.frame(height: 105)
+                }
+                Link(release.available ? "Download on GitHub ↗" : "View releases on GitHub ↗", destination: release.url)
+            }
+
         }
         .padding(28).frame(width: 350)
     }
@@ -218,6 +310,8 @@ final class Model: ObservableObject {
 }
 
 struct Dashboard: View {
+    @EnvironmentObject private var updates: UpdateModel
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var model = Model()
     @AppStorage("appearance") private var appearance = "System"
     private func applyAppearance(_ choice: String) {
@@ -241,6 +335,9 @@ struct Dashboard: View {
                 Picker("Appearance", selection: $appearance) {
                     ForEach(["System","Light","Dark"], id: \.self) { Text($0).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 205).help("Appearance")
+            }
+            if let info = updates.release, info.available {
+                Button("RallyCut \(info.version) is available — View update") { openWindow(id: "about") }
             }
             VStack(alignment: .leading, spacing: 18) {
                 VStack(spacing: 10) {
