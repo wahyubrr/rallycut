@@ -5,6 +5,28 @@ import UniformTypeIdentifiers
 private let lime = Color(red: 0.80, green: 0.97, blue: 0.35)
 private let ink = Color(red: 0.045, green: 0.12, blue: 0.125)
 
+/// Draw the mark directly so it also works outside an asset catalog.
+struct TennisMark: View {
+    let color: Color
+    var body: some View {
+        Canvas { context, size in
+            let scale = min(size.width, size.height) / 632
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            context.scaleBy(x: scale, y: -scale)
+            context.rotate(by: .radians(-0.55))
+            let ball = Path(ellipseIn: CGRect(x: -316, y: -316, width: 632, height: 632))
+            context.clip(to: ball)
+            context.fill(ball, with: .color(color))
+            context.blendMode = .destinationOut
+            for x in [-768, 88] {
+                let seam = Path(ellipseIn: CGRect(x: x, y: -340, width: 680, height: 680))
+                context.stroke(seam, with: .color(.black), lineWidth: 42)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 @main
 struct RallyCutApp: App {
     @NSApplicationDelegateAdaptor(Delegate.self) var delegate
@@ -38,8 +60,10 @@ struct AboutView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable().frame(width: 92, height: 92)
+            TennisMark(color: lime)
+                .frame(width: 66, height: 66)
+                .frame(width: 92, height: 92)
+                .background(ink, in: RoundedRectangle(cornerRadius: 21))
             Text("RallyCut").font(.system(size: 26, weight: .bold, design: .rounded))
             Text("Version \(version)").foregroundStyle(.secondary)
             Divider().padding(.vertical, 6)
@@ -211,7 +235,7 @@ struct Dashboard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 12) {
-                Image("TennisBall").renderingMode(.template).resizable().frame(width: 34, height: 34).foregroundStyle(accent)
+                TennisMark(color: accent).frame(width: 34, height: 34)
                 Text("RallyCut").font(.system(size: 29, weight: .bold, design: .rounded))
                 Spacer()
                 Picker("Appearance", selection: $appearance) {

@@ -12,7 +12,7 @@ cargo build --locked --release -p rallycut-cli --features bundle
 cp target/release/rallycut "$contents/Helpers/rallycut"
 cp apps/macos/Info.plist "$contents/"
 swiftc -target "$(uname -m)-apple-macos13.0" -O -swift-version 5 -parse-as-library -module-cache-path "$PWD/build/swift-modules" apps/macos/RallyCut.swift -o "$contents/MacOS/RallyCut"
-swift -module-cache-path "$PWD/build/swift-modules" apps/macos/Icon.swift "$stage/Icon.iconset" "$contents/Resources/RallyCut.icns" "$contents/Resources/TennisBall.png"
+swift -module-cache-path "$PWD/build/swift-modules" apps/macos/Icon.swift "$stage/Icon.iconset" "$contents/Resources/RallyCut.icns"
 codesign --force --sign - "$contents/Helpers/rallycut"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
