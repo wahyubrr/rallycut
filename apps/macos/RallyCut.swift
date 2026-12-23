@@ -234,54 +234,13 @@ enum Mode: String, CaseIterable {
 
 @MainActor
 final class Model: ObservableObject {
-    @Published var previewPosition = 25.0
-    @Published var previewSource: URL?
-    @Published var previewImage: CGImage?
-    @Published var previewFailed = false
-    @Published var sources: [URL] = [] {
-        didSet { previewSource = sources.first }
-    }
+    @Published var sources: [URL] = []
     @Published var destination: URL?
     @Published var mode = Mode.combined
-    enum Detection: String, CaseIterable {
-        case standard = "Standard", fast = "Fast", highlight = "Highlight"
-
-        var summary: String {
-            switch self {
-            case .standard: return "Checks court movement around likely hit sounds."
-            case .fast: return "Uses hit sounds alone for faster processing."
-            case .highlight: return "Keeps exchanges that meet your minimum hit count. Requires audio."
-            }
-        }
-    }
-    @Published var detection = Detection.standard
-    @Published var smartCrop = false
-    @Published var playerAI = false
-    let hasPlayerAI = Bundle.main.url(forResource: "yolo11n-pose", withExtension: "onnx") != nil
-    @Published var trackNet = false
-    let hasTrackNet = Bundle.main.url(forResource: "tracknet-ball", withExtension: "onnx") != nil
-    @Published var ballTrail = false
-    @Published var portrait = true
-    @Published var zoom = 1.0
-    @Published var vertical: Double?
-    var verticalArgs: [String] { vertical.map { ["--vertical", String(Int($0))] } ?? [] }
-    @Published var settingsHeight: CGFloat = 460
-    @Published var fullVideo = false
-    var cropping: Bool { smartCrop && mode != .report }
-    var cropOnly: Bool { cropping && fullVideo && mode == .combined }
+    @Published var fast = false
     @Published var precise = false
-    @Published var minimumHits = 3
-    @Published var hitGap = 4.0
-    @Published var leadIn = 2.5
-    @Published var followThrough = 2.5
-    @Published var allowMissed = true
-    @Published var verifyMotion = true
-    @Published var verifyStrokes = true
     @Published var threshold = 9.0
     @Published var court = ""
-    var courtArgs: [String] {
-        return detection != .fast && !court.isEmpty ? ["--court", court] : []
-    }
     @Published var hovering = false
     @Published var advanced = false
     @Published var busy = false
@@ -291,25 +250,6 @@ final class Model: ObservableObject {
     @Published var results: [URL] = []
     private var task: Process?
     private var stopping = false
-    var processingNote: String? {
-        let analyzing = exportPercent == nil && !cropOnly
-        if cropping && (playerAI || trackNet) {
-            return "Smart Crop with AI tracking can take longer than the recording."
-        }
-        if cropping {
-            return "Smart Crop tracks the action and re-encodes the video. This can take several minutes."
-        }
-        if mode != .report && precise {
-            return "Precise cuts re-encode video and audio. This can take several minutes."
-        }
-        if analyzing && detection != .fast && (detection == .standard || verifyMotion) {
-            return "Analyzing the full recording for rallies can take several minutes."
-        }
-        if sources.count > 1 || sources.first?.hasDirectoryPath == true {
-            return "RallyCut processes recordings one at a time. Large batches can take a while."
-        }
-        return nil
-    }
     var folders: [URL] {
         if let destination { return [destination] }
         return Array(Set(sources.map {
@@ -364,45 +304,24 @@ final class Model: ObservableObject {
         var args = sources.flatMap { ["-i", $0.path] }
         if let destination { args += ["-o", destination.path] }
         args += ["--threshold", String(Int(threshold))]
-        if cropping {
-            args += ["--smart-crop", portrait ? "portrait" : "landscape", "--zoom", String(zoom)]
-            if trackNet { args.append("--tracknet") }
-            if playerAI { args.append("--player-ai") }
-            args += verticalArgs
-            if ballTrail { args.append("--ball-trail") }
-            if cropOnly { args.append("--crop-only") }
-        }
-        if detection == .highlight && !cropOnly {
-            args += ["--highlight", "--min-hits", String(minimumHits), "--hit-gap", String(hitGap),
-                     "--lead-in", String(leadIn), "--follow-through", String(followThrough)]
-            if !allowMissed { args.append("--strict-gap") }
-            if !verifyMotion { args.append("--audio-only") }
-            else if !verifyStrokes { args.append("--basic-motion") }
-        }
-        if detection == .fast && !cropOnly { args.append("--fast") }
+        if fast { args.append("--fast") }
         if mode == .report { args.append("--timestamp-only") }
         if mode == .split { args.append("--split") }
-        if precise && !cropping && mode != .report { args.append("--precise") }
-        args += courtArgs
+        if precise && mode != .report { args.append("--precise") }
+        if !fast && !court.isEmpty { args += ["--court",court] }
         process.arguments = args
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
         process.standardInput = FileHandle.nullDevice
         stopping = false
-        let scratch = prepareInference(process, args)
-        do { try process.run() } catch {
-            if let scratch { try? FileManager.default.removeItem(at: scratch) }
-            failure = error.localizedDescription
-            return
-        }
+        do { try process.run() } catch { failure = error.localizedDescription; return }
         busy = true
         task = process
         status = "Opening recording…"
         DispatchQueue.global(qos: .userInitiated).async {
             var tail = [String]()
             var total = 0
-            var hardwareFallback = false
             var pending = Data()
             while true {
                 let data = pipe.fileHandleForReading.availableData
@@ -412,7 +331,6 @@ final class Model: ObservableObject {
                 while let end = pending.firstIndex(of: 10) {
                     let line = String(decoding: pending[..<end], as: UTF8.self)
                     pending.removeSubrange(...end)
-                    if line.contains("hwaccel initialisation returned error") || line.contains("Retrying on CPU") || line.contains("Core ML unavailable") { hardwareFallback = true }
                     if line.hasPrefix("Export: "), let marker = line.range(of: "% "),
                        let percent = Int(line[..<marker.lowerBound].dropFirst(8)) {
                         let stage = String(line[marker.upperBound...])
@@ -436,10 +354,8 @@ final class Model: ObservableObject {
                 }
             }
             process.waitUntilExit()
-            if let scratch { try? FileManager.default.removeItem(at: scratch) }
             let summary = tail.suffix(3).joined(separator: "\n")
             let count = total
-            let usedFallback = hardwareFallback
             DispatchQueue.main.async {
                 self.exportPercent = nil
                 self.busy = false
@@ -448,226 +364,10 @@ final class Model: ObservableObject {
                 else if process.terminationStatus == 0 {
                     self.results = outputFolders
                     self.status = count == 0 ? "No rallies detected. Report saved." : "\(count) clips identified • Saved"
-                    if usedFallback { self.status += " • CPU fallback used" }
                 } else {
                     self.status = "Processing failed"
                     self.failure = summary.isEmpty ? "The processing engine stopped unexpectedly." : summary
                 }
-            }
-        }
-    }
-}
-
-// Each Core ML compiler gets a private working directory. This also
-// isolates an outgoing preview from its replacement during scrubbing.
-private func prepareInference(_ process: Process, _ args: [String]) -> URL? {
-    guard !args.contains("--cpu-only"), args.contains("--tracknet") || args.contains("--player-ai") else { return nil }
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("RallyCut-\(UUID().uuidString)", isDirectory: true)
-    do {
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-    } catch { return nil }
-    var env = ProcessInfo.processInfo.environment
-    env["TMPDIR"] = dir.path + "/"
-    process.environment = env
-    return dir
-}
-
-private func previewBytes(_ args: [String]) async -> Data? {
-    guard !Task.isCancelled else { return nil }
-    let process = Process()
-    process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/rallycut")
-    process.arguments = args
-    let pipe = Pipe()
-    process.standardOutput = pipe
-    let scratch = prepareInference(process, args)
-    defer { if let scratch { try? FileManager.default.removeItem(at: scratch) } }
-    do { try process.run() } catch { return nil }
-    return await withTaskCancellationHandler(operation: {
-        await Task.detached(priority: .userInitiated) { () -> Data? in
-            let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return process.terminationStatus == 0 ? bytes : nil
-        }.value
-    }, onCancel: {
-        if process.isRunning { process.terminate() }
-    })
-}
-
-private func previewFrame(_ data: Data?, _ w: Int, _ h: Int) -> CGImage? {
-        guard let data, data.count == w*h*4, let provider = CGDataProvider(data: data as CFData),
-              let image = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
-                                  bytesPerRow: w*4, space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
-                                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-        else { return nil }
-        return image
-}
-
-@MainActor
-private final class PreviewPlayer: ObservableObject {
-    @Published var image: CGImage?
-    @Published var loading = false
-    @Published var playing = false
-    @Published var failed = false
-    private var frames = Data()
-    private var index = 0
-    private var task: Task<Void, Never>?
-    private var portrait = true
-    private let stride = 384 * 216 * 4
-
-    func reset() {
-        task?.cancel()
-        task = nil
-        frames = Data()
-        index = 0
-        image = nil
-        playing = false
-        loading = false
-        failed = false
-    }
-
-    func toggle(_ args: [String], portrait: Bool) {
-        if playing {
-            task?.cancel()
-            playing = false
-            return
-        }
-        self.portrait = portrait
-        failed = false
-        loading = frames.isEmpty
-        task = Task {
-            if frames.isEmpty {
-                let bytes = await previewBytes(args + ["--preview-play"])
-                guard !Task.isCancelled else { return }
-                loading = false
-                guard let bytes, !bytes.isEmpty, bytes.count % stride == 0 else {
-                    failed = true
-                    return
-                }
-                frames = bytes
-            }
-            playing = true
-            let start = ProcessInfo.processInfo.systemUptime
-            let first = index
-            while !Task.isCancelled {
-                let offset = index * stride
-                image = previewFrame(frames.subdata(in: offset..<(offset + stride)),
-                                     portrait ? 216 : 384, portrait ? 384 : 216)
-                index += 1
-                if index >= frames.count / stride {
-                    index = 0
-                    playing = false
-                    return
-                }
-                let delay = start + Double(index - first) / 20 - ProcessInfo.processInfo.systemUptime
-                do { try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1e9)) }
-                catch { return }
-            }
-        }
-    }
-}
-
-private struct CropPreview: View {
-    @StateObject private var player = PreviewPlayer()
-    @EnvironmentObject private var model: Model
-
-    private var arguments: [String] {
-        guard let source = model.previewSource ?? model.sources.first else { return [] }
-        var args = ["-i", source.path, "--smart-crop", model.portrait ? "portrait" : "landscape",
-                    "--zoom", String(model.zoom), "--preview-percent", String(Int(model.previewPosition))]
-        if model.trackNet { args.append("--tracknet") }
-        if model.playerAI { args.append("--player-ai") }
-        args += model.verticalArgs
-        if model.ballTrail { args.append("--ball-trail") }
-        args += model.courtArgs
-        return args
-    }
-
-    private func refresh(_ args: [String]) async {
-        player.reset()
-        model.previewFailed = false
-        model.previewImage = nil
-        guard !args.isEmpty else { return }
-        do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
-        let portrait = model.portrait
-        let data = await previewBytes(args)
-        guard !Task.isCancelled, args == arguments else { return }
-        let w = portrait ? 288 : 512
-        let h = portrait ? 512 : 288
-        model.previewImage = previewFrame(data, w, h)
-        model.previewFailed = model.previewImage == nil
-    }
-
-    var body: some View {
-        VStack(spacing: 7) {
-            HStack {
-                Text("Crop preview").font(.headline)
-                Spacer()
-                if model.sources.count > 1 {
-                    Picker("Preview source", selection: $model.previewSource) {
-                        ForEach(model.sources, id: \.self) { url in
-                            Text(url.lastPathComponent).tag(Optional(url))
-                        }
-                    }.labelsHidden().frame(maxWidth: 260)
-                }
-            }
-            if model.sources.isEmpty {
-                Text("Choose a video to preview the crop.").foregroundStyle(.secondary)
-            } else {
-                ZStack {
-                    Color.black
-                    if let image = player.image ?? model.previewImage {
-                        Image(decorative: image, scale: 1).resizable().scaledToFit()
-                    } else if model.previewFailed {
-                        Text("Preview unavailable. Try another position or video.").foregroundStyle(.white)
-                    } else {
-                        ProgressView().controlSize(.small).colorScheme(.dark)
-                    }
-                }.frame(height: 210).clipShape(RoundedRectangle(cornerRadius: 9))
-                HStack {
-                    Button {
-                        player.toggle(arguments, portrait: model.portrait)
-                    } label: {
-                        Label(player.playing ? "Pause" : "Play", systemImage: player.playing ? "pause.fill" : "play.fill")
-                    }.disabled(player.loading)
-                    Slider(value: $model.previewPosition, in: 0...99, step: 1).accessibilityLabel("Preview position")
-                    Text("\(Int(model.previewPosition))%").monospacedDigit().frame(width: 40)
-                }
-                if player.loading {
-                    HStack { ProgressView().controlSize(.small); Text("Preparing camera pan…") }
-                } else {
-                    Text(player.failed ? "Playback unavailable. Try another position." : "Up to 5 seconds • Auto-pan • No sound or trail")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }.task(id: arguments) { await refresh(arguments) }
-        .onDisappear { player.reset() }
-        .onChange(of: model.busy) { busy in if busy { player.reset() } }
-    }
-}
-
-private struct HighlightOptions: View {
-    @EnvironmentObject private var model: Model
-    private func seconds(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
-        HStack {
-            Text(label).frame(width: 150, alignment: .leading)
-            Slider(value: value, in: range, step: 0.5)
-            Text(String(format: "%.1f s", value.wrappedValue)).monospacedDigit()
-        }
-    }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Stepper("Minimum hits per rally   \(model.minimumHits)", value: $model.minimumHits, in: 3...30)
-            seconds("Maximum hit gap", $model.hitGap, 2...8)
-            seconds("Before first hit", $model.leadIn, 0...10)
-            seconds("After last hit", $model.followThrough, 0...10)
-            Toggle("Allow missed hits", isOn: $model.allowMissed)
-                .help("Bridge a longer pause when nearby hits match the rhythm. Only detected hits count.")
-            Toggle("Verify player movement", isOn: $model.verifyMotion)
-            if model.verifyMotion {
-                Toggle("Require two stroke-like movements", isOn: $model.verifyStrokes)
-                    .help("Checks for swings and filters repeated bounces near a stationary player before counting hits.")
             }
         }
     }
@@ -690,152 +390,6 @@ struct Dashboard: View {
     private var dark: Bool { scheme == .dark }
     private var accent: Color { dark ? lime : Color(red: 0.02, green: 0.39, blue: 0.29) }
 
-    private var settings: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(spacing: 10) {
-                Image(systemName: model.sources.isEmpty ? "square.and.arrow.down" : "film")
-                    .font(.system(size: 24)).foregroundStyle(accent)
-                Text(model.selectionTitle).font(.headline).lineLimit(1).truncationMode(.middle)
-                if !model.sources.isEmpty {
-                    Text(model.sources.map(\.lastPathComponent).joined(separator: "  •  "))
-                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                        .help(model.sources.map(\.path).joined(separator: "\n"))
-                }
-                HStack {
-                    Button("Choose Videos…") { model.choose(.videos) }
-                    Button("Choose Folder…") { model.choose(.folders) }
-                }
-            }.padding(.horizontal).frame(maxWidth: .infinity).frame(height: 152)
-            .background(accent.opacity(model.hovering ? 0.15 : 0.045), in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(accent.opacity(0.5),style: StrokeStyle(lineWidth: 1,dash: [6,5])).allowsHitTesting(false))
-            .contentShape(Rectangle())
-            .dropDestination(for: URL.self) { urls, _ in
-                model.receive(urls)
-            } isTargeted: { model.hovering = $0 }
-            cropCard
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Export").font(.headline)
-                Picker("Export", selection: $model.mode) {
-                    ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented)
-                Text(model.cropOnly ? "One cropped video per recording. Rally detection is skipped." : model.mode.detail).foregroundStyle(.secondary).font(.callout)
-            }
-            HStack {
-                Image(systemName: "folder").foregroundStyle(accent)
-                Text(model.folders.count > 1 ? "Output folder in each input directory" : (model.folders.first?.path ?? "Output folder beside the recording")).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                if model.destination != nil {
-                    Button("Reset") { model.destination = nil; model.reset() }
-                }
-                Button("Change…") { model.choose(.output) }
-            }
-            Label("Hardware acceleration • Automatic", systemImage: "bolt.fill").font(.callout).foregroundStyle(.secondary)
-                .help("Use Core ML for AI tracking and VideoToolbox for video encoding when available. Stream copy keeps the original quality.")
-            Divider()
-            if !model.cropOnly {
-            DisclosureGroup("Detection and quality", isExpanded: $model.advanced) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Picker("Detection", selection: $model.detection) {
-                        ForEach(Model.Detection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.menu)
-                    if model.detection == .highlight { HighlightOptions() }
-                    Text(model.detection.summary)
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("Precise cuts • Re-encode video and audio", isOn: $model.precise).disabled(model.mode == .report || model.cropping)
-                    HStack {
-                        Text("Detection threshold")
-                        Slider(value: $model.threshold, in: 3...25, step: 1)
-                        Text("\(Int(model.threshold))").monospacedDigit()
-                    }.help("Raise the threshold to reduce false hits. Default 9.")
-                    HStack {
-                        Text("Court area (%)")
-                        TextField("Default • or left, top, width, height", text: $model.court)
-                    }.disabled(model.detection == .fast)
-                }.padding(.top, 10)
-            }
-            }
-        }.disabled(model.busy || updates.installing)
-    }
-
-    private var verticalControl: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Vertical position").font(.headline)
-                Spacer()
-                Text(model.vertical.map { "\(Int($0))%" } ?? "Court center").monospacedDigit()
-                Button("Reset") { model.vertical = nil }.disabled(model.vertical == nil)
-            }
-            HStack {
-                Text("Top")
-                Slider(value: Binding(get: { model.vertical ?? 50 }, set: { model.vertical = $0 }),
-                       in: 0...100, step: 1).tint(accent).accessibilityLabel("Vertical position")
-                Text("Bottom")
-            }
-            Text("Position stays fixed. Zoom in if the frame already uses the full height.")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private var cropCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 14) {
-                Image(systemName: "crop")
-                    .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(dark ? ink : .white)
-                    .frame(width: 42, height: 42)
-                    .background(accent, in: RoundedRectangle(cornerRadius: 11))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Smart Crop").font(.system(size: 18, weight: .bold, design: .rounded))
-                    Text(model.mode == .report ? "Available for video exports" : "Horizontal auto-pan  •  Fixed zoom and height")
-                        .foregroundStyle(.secondary).font(.callout)
-                }
-                Spacer()
-                Toggle("Smart Crop", isOn: $model.smartCrop)
-                    .labelsHidden().toggleStyle(.switch).controlSize(.large).tint(accent)
-            }
-            if model.cropping {
-                Picker("Framing", selection: $model.portrait) {
-                    Text("Portrait  9:16").tag(true)
-                    Text("Landscape  16:9").tag(false)
-                }.labelsHidden().pickerStyle(.segmented)
-                HStack {
-                    Text("Fixed zoom").font(.headline)
-                    Slider(value: $model.zoom, in: 1...3, step: 0.05).tint(accent)
-                    Text(String(format: "%.2f×", model.zoom)).monospacedDigit().frame(width: 55)
-                }
-                if model.hasPlayerAI {
-                    Picker("Player tracking", selection: $model.playerAI) {
-                        Text("Standard").tag(false)
-                        Text("Smart AI").tag(true)
-                    }.pickerStyle(.segmented)
-                    if model.playerAI {
-                        Text("Tracks both players locally. Preview and export take longer.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                verticalControl
-                if model.hasTrackNet {
-                    Toggle("TrackNet ball tracking", isOn: $model.trackNet)
-                    if model.trackNet {
-                        Text("Uses multiple frames to follow ball flight. Preview and export take longer. Turn on Ball Trail to show the path.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Toggle("Ball Trail", isOn: $model.ballTrail)
-                    .help("Show a fading trail behind the detected ball in preview and export.")
-                CropPreview()
-                if model.mode == .combined {
-                    Toggle("Crop full video without cutting rallies", isOn: $model.fullVideo)
-                }
-                Text(model.zoom == 1 ? "Cropping re-encodes video. At 1×, panning needs extra width." : "Cropping re-encodes video. The zoom stays fixed throughout.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }.padding(15).frame(maxWidth: .infinity)
-        .background(accent.opacity(model.cropping ? 0.12 : 0.065), in: RoundedRectangle(cornerRadius: 15))
-        .overlay(RoundedRectangle(cornerRadius: 15).stroke(accent.opacity(model.cropping ? 0.65 : 0.25)))
-        .disabled(model.mode == .report)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 12) {
@@ -849,24 +403,60 @@ struct Dashboard: View {
             if let info = updates.release, info.available {
                 Button("RallyCut \(info.version) is available — View update") { openWindow(id: "about") }
             }
-            ScrollView {
-                settings
-                .padding(4)
-                .background(GeometryReader { geometry in
-                    Color.clear.onAppear { model.settingsHeight = geometry.size.height }
-                        .onChange(of: geometry.size.height) { model.settingsHeight = $0 }
-                })
-            }
-            .frame(height: min(model.settingsHeight, max(240, (NSScreen.main?.visibleFrame.height ?? 900) - 290 - (model.processingNote == nil ? 0 : 66))))
-            if let note = model.processingNote {
-                Label {
-                    Text(note).font(.callout).fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "clock").foregroundStyle(accent)
+            VStack(alignment: .leading, spacing: 18) {
+                VStack(spacing: 10) {
+                    Image(systemName: model.sources.isEmpty ? "square.and.arrow.down" : "film")
+                        .font(.system(size: 24)).foregroundStyle(accent)
+                    Text(model.selectionTitle).font(.headline).lineLimit(1).truncationMode(.middle)
+                    if !model.sources.isEmpty {
+                        Text(model.sources.map(\.lastPathComponent).joined(separator: "  •  "))
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            .help(model.sources.map(\.path).joined(separator: "\n"))
+                    }
+                    HStack {
+                        Button("Choose Videos…") { model.choose(.videos) }
+                        Button("Choose Folder…") { model.choose(.folders) }
+                    }
+                }.padding(.horizontal).frame(maxWidth: .infinity).frame(height: 152)
+                .background(accent.opacity(model.hovering ? 0.15 : 0.045), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(accent.opacity(0.5),style: StrokeStyle(lineWidth: 1,dash: [6,5])).allowsHitTesting(false))
+                .contentShape(Rectangle())
+                .dropDestination(for: URL.self) { urls, _ in
+                    model.receive(urls)
+                } isTargeted: { model.hovering = $0 }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Export").font(.headline)
+                    Picker("Export", selection: $model.mode) {
+                        ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.labelsHidden().pickerStyle(.segmented)
+                    Text(model.mode.detail).foregroundStyle(.secondary).font(.callout)
                 }
-                .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                .background(accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-            }
+                HStack {
+                    Image(systemName: "folder").foregroundStyle(accent)
+                    Text(model.folders.count > 1 ? "Output folder in each input directory" : (model.folders.first?.path ?? "Output folder beside the recording")).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if model.destination != nil {
+                        Button("Reset") { model.destination = nil; model.reset() }
+                    }
+                    Button("Change…") { model.choose(.output) }
+                }
+                Divider()
+                DisclosureGroup("Detection and quality", isExpanded: $model.advanced) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle("Fast mode • Use audio only", isOn: $model.fast)
+                        Toggle("Precise cuts • Re-encode video and audio", isOn: $model.precise).disabled(model.mode == .report)
+                        HStack {
+                            Text("Detection threshold")
+                            Slider(value: $model.threshold, in: 3...25, step: 1)
+                            Text("\(Int(model.threshold))").monospacedDigit()
+                        }.help("Raise the threshold to reduce false hits. Default 9.")
+                        HStack {
+                            Text("Court area (%)")
+                            TextField("Default • or left, top, width, height", text: $model.court)
+                        }.disabled(model.fast)
+                    }.padding(.top, 10)
+                }
+            }.disabled(model.busy || updates.installing)
             if let percent = model.exportPercent {
                 HStack {
                     ProgressView(value: Double(percent), total: 100).tint(accent)

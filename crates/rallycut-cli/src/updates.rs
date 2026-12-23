@@ -24,55 +24,23 @@ fn compatible(asset: &Value) -> bool {
         && (name.ends_with(".zip") || name.ends_with(".tar.gz") || name.ends_with(".dmg"))
 }
 
-fn update_token() -> Option<String> {
-    if let Ok(token) = std::env::var("RALLYCUT_GITHUB_TOKEN") {
-        return (!token.trim().is_empty()).then(|| token.trim().to_owned());
-    }
-    // Finder launches don't normally include Homebrew in PATH.
-    #[cfg(target_os = "macos")]
-    for path in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
-        if let Ok(output) = std::process::Command::new(path)
-            .args(["auth", "token", "--hostname", "github.com"])
-            .output()
-        {
-            if output.status.success() {
-                let token = String::from_utf8(output.stdout).ok()?;
-                return (!token.trim().is_empty()).then(|| token.trim().to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn github_get(
-    client: &Client,
-    url: &str,
-    token: Option<&str>,
-    accept: &str,
-) -> Result<reqwest::blocking::Response> {
-    let mut request = client.get(url).header("Accept", accept);
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
-    }
-    let response = request
-        .send()
-        .map_err(|_| "Could not reach GitHub. Check your connection and try again.")?;
-    let status = response.status().as_u16();
-    match status {
-        200..=299 => Ok(response),
-        429 | 403 if status == 429 || response.headers().get("x-ratelimit-remaining").is_some_and(|v| v == "0") || response.headers().contains_key("retry-after") =>
-            Err("GitHub rate limit reached. Try again later or configure RALLYCUT_GITHUB_TOKEN.".into()),
-        401 | 403 | 404 => Err(format!("GitHub HTTP {status}. Check access to wahyubrr/rallycut and the requested release. Set RALLYCUT_GITHUB_TOKEN with Contents read access.").into()),
-        _ => Err(format!("GitHub returned HTTP {status}. Try again later.").into()),
-    }
-}
-
-fn latest(beta: bool, token: Option<&str>) -> Result<(Value, Option<[u64; 2]>)> {
+fn latest(beta: bool) -> Result<Value> {
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("RallyCut/", env!("CARGO_PKG_VERSION")))
         .build()?;
-    let response = github_get(&client, API, token, "application/vnd.github+json")?;
+    let response = client
+        .get(API)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .map_err(|_| "Could not reach GitHub. Check your connection and try again.")?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "GitHub returned HTTP {}. Try again later.",
+            response.status().as_u16()
+        )
+        .into());
+    }
     let releases: Vec<Value> = serde_json::from_reader(response)?;
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let latest = releases
@@ -90,22 +58,21 @@ fn latest(beta: bool, token: Option<&str>) -> Result<(Value, Option<[u64; 2]>)> 
             Some((version, tag, r))
         })
         .max_by(|a, b| a.0.cmp_precedence(&b.0));
-    let ids = latest.as_ref().and_then(|(v, _, r)| signed_asset(r, v));
     let result = match latest {
         Some((v, tag, r)) => json!({
             "available":v.cmp_precedence(&current).is_gt(),
-            "installable": ids.is_some() && v.cmp_precedence(&current).is_gt(),
+            "installable": signed_asset(r,&v).is_some() && v.cmp_precedence(&current).is_gt(),
             "version":v.to_string(),
             "url":format!("{PAGE}/tag/{tag}"),
             "notes":r["body"].as_str().unwrap_or("").chars().take(6000).collect::<String>()
         }),
         None => json!({"available":false,"installable":false,"version":"","notes":"","url":PAGE}),
     };
-    Ok((result, ids))
+    Ok(result)
 }
 
 pub fn check(beta: bool) -> Result<()> {
-    println!("{}", latest(beta, update_token().as_deref())?.0);
+    println!("{}", latest(beta)?);
     Ok(())
 }
 
@@ -120,19 +87,21 @@ fn filename(version: &Version) -> String {
     format!("RallyCut-v{version}-{os}-{arch}.{ext}")
 }
 
-fn signed_asset(r: &Value, v: &Version) -> Option<[u64; 2]> {
+fn signed_asset(r: &Value, v: &Version) -> Option<()> {
     let file = filename(v);
     let assets = r["assets"].as_array()?;
     if r["tag_name"] != format!("v{v}") {
         return None;
     }
-    let id = |name: &str| {
-        assets
+    for name in [&file, &format!("{file}.sig")] {
+        if !assets
             .iter()
-            .find(|a| a["name"] == name && a["state"] == "uploaded")?["id"]
-            .as_u64()
-    };
-    Some([id(&file)?, id(&format!("{file}.sig"))?])
+            .any(|a| a["name"] == *name && a["state"] == "uploaded")
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 pub fn install(request: &str, beta: bool) -> Result<()> {
@@ -142,28 +111,22 @@ pub fn install(request: &str, beta: bool) -> Result<()> {
     };
     use std::io::{Read, Write};
     let version = Version::parse(request)?;
-    let token = update_token();
-    let (info, ids) = latest(beta, token.as_deref())?;
+    let info = latest(beta)?;
     if info["installable"] != true || info["version"] != request {
         return Err("Release changed or has no signature. Check again.".into());
     }
     let name = filename(&version);
-    let [archive_id, signature_id] = ids.ok_or("Missing release assets")?;
+    let url = format!("{PAGE}/download/v{version}/{name}");
     let client = Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(300))
         .user_agent(concat!("RallyCut/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let mut signature = vec![];
-    let download = |id: u64| {
-        github_get(
-            &client,
-            &format!("https://api.github.com/repos/wahyubrr/rallycut/releases/assets/{id}"),
-            token.as_deref(),
-            "application/octet-stream",
-        )
-    };
-    download(signature_id)?
+    client
+        .get(format!("{url}.sig"))
+        .send()?
+        .error_for_status()?
         .take(65)
         .read_to_end(&mut signature)?;
     if signature.len() != 64 {
@@ -171,7 +134,7 @@ pub fn install(request: &str, beta: bool) -> Result<()> {
     }
     let mut archive = tempfile::NamedTempFile::new()?;
     let mut hash = Context::new(&SHA256);
-    let mut body = download(archive_id)?;
+    let mut body = client.get(url).send()?.error_for_status()?;
     let mut buf = [0u8; 65536];
     let mut total = 0usize;
     loop {
@@ -192,17 +155,4 @@ pub fn install(request: &str, beta: bool) -> Result<()> {
         .verify(&message, &signature)
         .map_err(|_| "Update signature failed. Nothing installed.")?;
     super::installer::apply(archive.path(), &version)
-}
-
-#[test]
-fn signed_download_requires_both_uploaded_asset_ids() {
-    let version = Version::new(1, 0, 0);
-    let name = filename(&version);
-    let mut release = json!({"tag_name":"v1.0.0","assets":[
-        {"name":format!("{name}.sig"),"state":"uploaded","id":42},
-        {"name":name,"state":"uploaded","id":21}
-    ]});
-    assert_eq!(signed_asset(&release, &version), Some([21, 42]));
-    release["assets"][0]["id"] = Value::Null;
-    assert_eq!(signed_asset(&release, &version), None);
 }

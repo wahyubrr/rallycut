@@ -1,14 +1,5 @@
-mod crop;
-pub use crop::{Crop, Orientation};
-#[derive(Clone, Copy, Default, PartialEq)]
-pub enum Detection {
-    #[default]
-    Standard,
-    Fast,
-    Highlight(rallycut_core::highlight::Settings),
-}
 use rallycut_core::{
-    group_with,
+    group,
     motion::{self, Court, FRAME_BYTES},
     Analyzer, Hit, Rally,
 };
@@ -21,7 +12,6 @@ use std::{
 use tempfile::TempDir;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Media {
-    accelerate: bool,
     dir: PathBuf,
     _workspace: Option<TempDir>,
 }
@@ -59,48 +49,6 @@ fn render(cmd: &mut Command, mut tick: impl FnMut(f64)) -> Result<()> {
     }
     Ok(())
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Encoder {
-    Copy,
-    VideoToolbox,
-    X264,
-    Mpeg4,
-}
-
-impl Encoder {
-    fn select(reencode: bool, accelerate: bool, encoders: &str) -> Self {
-        let has = |name: &str| {
-            encoders
-                .lines()
-                .any(|line| line.split_whitespace().nth(1) == Some(name))
-        };
-        if !reencode {
-            Self::Copy
-        } else if accelerate && has("h264_videotoolbox") {
-            Self::VideoToolbox
-        } else if has("libx264") {
-            Self::X264
-        } else {
-            Self::Mpeg4
-        }
-    }
-    fn args(self) -> &'static [&'static str] {
-        match self {
-            Self::VideoToolbox => &["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-q:v", "80"],
-            Self::X264 => &["-c:v", "libx264", "-crf", "18"],
-            Self::Mpeg4 => &["-c:v", "mpeg4", "-q:v", "2"],
-            Self::Copy => &["-c", "copy"],
-        }
-    }
-    fn label(self) -> &'static str {
-        match self {
-            Self::VideoToolbox => "VideoToolbox",
-            Self::X264 | Self::Mpeg4 => "CPU",
-            Self::Copy => "Stream copy",
-        }
-    }
-}
-
 impl Media {
     #[cfg(feature = "bundle")]
     pub fn new() -> Result<Self> {
@@ -121,7 +69,6 @@ impl Media {
         }
         Ok(Self {
             dir,
-            accelerate: true,
             _workspace: Some(temp),
         })
     }
@@ -135,25 +82,9 @@ impl Media {
         };
         Ok(Self {
             dir,
-            accelerate: true,
             _workspace: None,
         })
     }
-    pub fn with_acceleration(mut self, enabled: bool) -> Self {
-        self.accelerate = enabled;
-        self
-    }
-
-    // Let FFmpeg fall back when the input codec or device cannot be
-    // accelerated. Request ordinary decoded frames for the CPU filters.
-    fn decoder(&self) -> Command {
-        let mut cmd = self.command("ffmpeg");
-        if self.accelerate && cfg!(target_os = "macos") {
-            cmd.args(["-hwaccel", "auto"]);
-        }
-        cmd
-    }
-
     fn command(&self, name: &str) -> Command {
         let mut c = Command::new(self.dir.join(tool(name)));
         #[cfg(windows)]
@@ -167,9 +98,27 @@ impl Media {
         }
         c
     }
-    fn analyze_audio(&self, path: &Path) -> Result<Analyzer> {
-        let mut cmd = self.command("ffmpeg");
-        let mut child = cmd
+    pub fn detect(
+        &self,
+        path: &Path,
+        threshold: f64,
+        fast: bool,
+        court: Court,
+    ) -> Result<Vec<Rally>> {
+        let duration = String::from_utf8(output(
+            self.command("ffprobe")
+                .args([
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=nw=1:nk=1",
+                ])
+                .arg(path),
+        )?)?
+        .trim()
+        .parse::<f64>()?;
+        let mut child = self
+            .command("ffmpeg")
             .arg("-i")
             .arg(path)
             .args([
@@ -193,62 +142,17 @@ impl Media {
                 }
             }
         }
-        if !child.wait()?.success() {
-            return Err("Audio decoding failed".into());
-        }
-        Ok(detector)
-    }
-    pub fn detect(
-        &self,
-        path: &Path,
-        threshold: f64,
-        mode: Detection,
-        court: Court,
-    ) -> Result<(Vec<Rally>, Option<String>)> {
-        let duration = String::from_utf8(output(
-            self.command("ffprobe")
-                .args([
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=nw=1:nk=1",
-                ])
-                .arg(path),
-        )?)?
-        .trim()
-        .parse::<f64>()?;
-        let detector = self.analyze_audio(path)?;
-        if (duration - detector.seconds()).abs() > 1. {
+        if !child.wait()?.success() || (duration - detector.seconds()).abs() > 1. {
             return Err("Audio decoding failed or audio duration differs from video".into());
         }
-        let fast = mode == Detection::Fast || matches!(mode,Detection::Highlight(s) if !s.motion);
         let mut hits = detector.candidates(if fast { threshold } else { threshold - 2. });
-        let mut tracker = (!fast).then(rallycut_core::strokes::Tracker::default);
         if !fast && !hits.is_empty() {
-            self.motion(path, &mut hits, court, tracker.as_mut())?;
+            self.motion(path, &mut hits, court)?;
         }
-        if let Detection::Highlight(s) = mode {
-            s.validate()?;
-            let rallies = s.select_with(hits, threshold, duration, tracker.as_ref());
-            let mut note=format!("Highlight • {}+ estimated hits • {}s gap • {}s before / {}s after • motion {} • missed-hit tolerance {}",s.minimum,s.gap,s.before,s.after,if s.motion{"on"}else{"off"},if s.bridge{"on"}else{"off"});
-            if tracker.is_some() && s.strokes {
-                note.push_str(" • two stroke-like movements required • repeated bounce filter on");
-            }
-            return Ok((rallies, Some(note)));
-        }
-        Ok((
-            group_with(hits, threshold, duration, tracker.as_ref()),
-            None,
-        ))
+        Ok(group(hits, threshold, duration))
     }
 
-    fn motion(
-        &self,
-        path: &Path,
-        hits: &mut Vec<Hit>,
-        court: Court,
-        mut tracker: Option<&mut rallycut_core::strokes::Tracker>,
-    ) -> Result<()> {
+    fn motion(&self, path: &Path, hits: &mut Vec<Hit>, court: Court) -> Result<()> {
         // FFmpeg samples presentation timestamps, including variable-rate video.
         // Keep only the requested frames, reusing overlaps between nearby hits.
         let mut evidence = vec![None; hits.len()];
@@ -260,7 +164,7 @@ impl Media {
         }
         let last = *wanted.last_key_value().unwrap().0;
         let mut child = self
-            .decoder()
+            .command("ffmpeg")
             .arg("-i")
             .arg(path)
             .args([
@@ -290,17 +194,10 @@ impl Media {
                     return Err(e.into());
                 }
             }
-            if tracker.is_none() && !wanted.contains_key(&index) {
-                continue;
-            }
-            let gray = court.grayscale(&frame)?;
-            if let Some(t) = tracker.as_mut() {
-                t.push(court, &gray);
-            }
             if let Some(indices) = wanted.remove(&index) {
                 for i in indices {
                     let frames = pending.entry(i).or_default();
-                    frames.push(gray.clone());
+                    frames.push(court.grayscale(&frame)?);
                     if frames.len() == motion::SAMPLE_COUNT {
                         evidence[i] = court.evidence(frames);
                         pending.remove(&i);
@@ -381,7 +278,6 @@ impl Media {
         cuts: &[Cut],
         split: bool,
         precise: bool,
-        crop: Option<Crop>,
         mut progress: impl FnMut(u8, &str),
     ) -> Result<()> {
         let total: f64 = cuts.iter().map(|c| c.rally.end - c.rally.start).sum();
@@ -401,19 +297,11 @@ impl Media {
         };
         let tmp = tempfile::tempdir_in(dest)?;
         let mut list = String::new();
-        let camera = crop.map(|c| self.camera(path, c)).transpose()?;
-        let reencode = precise || camera.is_some();
-        let encoders = if reencode {
-            String::from_utf8_lossy(&output(self.command("ffmpeg").arg("-encoders"))?).into_owned()
-        } else {
-            String::new()
-        };
-        let mut encoder = Encoder::select(reencode, self.accelerate, &encoders);
-        let mut parts = tempfile::tempdir_in(tmp.path())?;
+        let x264 = precise
+            && String::from_utf8_lossy(&output(self.command("ffmpeg").arg("-encoders"))?)
+                .contains("libx264 ");
         let stem = path.file_stem().unwrap().to_string_lossy();
-        let mut i = 0;
-        while i < cuts.len() {
-            let cut = &cuts[i];
+        for (i, cut) in cuts.iter().enumerate() {
             let r = &cut.rally;
             let name = format!(
                 "{:03}_{:07}-{:07}.mov",
@@ -421,56 +309,28 @@ impl Media {
                 (r.start * 1000.).round() as u64,
                 (r.end * 1000.).round() as u64
             );
-            let target = parts.path().join(&name);
-            let mut cmd = if reencode {
-                self.decoder()
+            let target = if split {
+                dest.join(format!("{stem}_{name}"))
             } else {
-                self.command("ffmpeg")
+                tmp.path().join(&name)
             };
+            let mut cmd = self.command("ffmpeg");
             cmd.args(["-progress", "pipe:1"])
                 .arg("-ss")
                 .arg(format!("{:.6}", r.start))
                 .arg("-i")
-                .arg(path);
-            let duration = r.end - r.start;
-            let mut planned = 0.;
-            if let Some(camera) = &camera {
-                let script = tmp.path().join(format!("pan-{i}.txt"));
-                if camera.needs_analysis() {
-                    planned = duration
-                        * if crop.is_some_and(|c| c.tracknet) {
-                            0.7
-                        } else {
-                            0.35
-                        };
-                }
-                if !script.exists() {
-                    let stage = format!("Planning pan for clip {} of {}", i + 1, cuts.len());
-                    if planned > 0. {
-                        report(clip_share * done / total, &stage);
-                    }
-                    fs::write(
-                        &script,
-                        self.pan(path, r, camera, |fraction| {
-                            report(clip_share * (done + planned * fraction) / total, &stage);
-                        })?,
-                    )?;
-                }
-            }
-            cmd.args(["-map", "0:v:0"]);
-            if camera.is_some() {
-                cmd.arg("-/filter:v")
-                    .arg(tmp.path().join(format!("pan-{i}.txt")));
-            }
-            cmd.arg("-t")
-                .arg(format!("{duration:.6}"))
-                .args(["-map", "0:a:0?"]);
-            cmd.args(encoder.args());
-            if reencode {
-                if camera.is_some() || encoder == Encoder::VideoToolbox {
-                    cmd.args(["-pix_fmt", "yuv420p"]);
-                }
-                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+                .arg(path)
+                .arg("-t")
+                .arg(format!("{:.6}", r.end - r.start))
+                .args(["-map", "0:v:0", "-map", "0:a:0"]);
+            if precise {
+                cmd.arg("-c:v")
+                    .args(if x264 {
+                        ["libx264", "-crf", "18"]
+                    } else {
+                        ["mpeg4", "-q:v", "2"]
+                    })
+                    .args(["-c:a", "aac", "-b:a", "192k"]);
             } else {
                 let drop = "noise=drop='lt(pts,0)'";
                 let filter = cut
@@ -482,56 +342,19 @@ impl Media {
                         )
                     })
                     .unwrap_or_else(|| drop.into());
-                cmd.args(["-bsf:v", &filter, "-bsf:a", drop]);
+                cmd.args(["-c", "copy", "-bsf:v", &filter, "-bsf:a", drop]);
             }
-            let stage = format!(
-                "Exporting clip {} of {} • {}",
-                i + 1,
-                cuts.len(),
-                encoder.label()
-            );
-            report(clip_share * (done + planned) / total, &stage);
-            let result = render(cmd.arg(&target), |seconds| {
-                report(
-                    clip_share
-                        * (done + planned + seconds.min(duration) * (1. - planned / duration))
-                        / total,
-                    &stage,
-                );
-            });
-            if let Err(error) = result {
-                if encoder != Encoder::VideoToolbox {
-                    return Err(error);
-                }
-                if std::env::var_os("RALLYCUT_AI_STATS").is_some() {
-                    eprintln!("VideoToolbox: {error}");
-                }
-                encoder = Encoder::select(true, false, &encoders);
-                report(
-                    clip_share * done / total,
-                    "VideoToolbox unavailable • Retrying on CPU",
-                );
-                // Never concatenate hardware H.264 with software MPEG-4 or
-                // different H.264 parameters. Reuse existing pan scripts.
-                parts = tempfile::tempdir_in(tmp.path())?;
-                if !split {
-                    i = 0;
-                    done = 0.;
-                    list.clear();
-                }
-                continue;
-            }
-            if split || encoder != Encoder::VideoToolbox {}
-            if split {
-                tempfile::TempPath::from_path(target)
-                    .persist_noclobber(dest.join(format!("{stem}_{name}")))?;
-            }
-            i += 1;
+            let stage = format!("Exporting clip {} of {}", i + 1, cuts.len());
+            let duration = r.end - r.start;
+            report(clip_share * done / total, &stage);
+            render(cmd.arg(target), |seconds| {
+                report(clip_share * (done + seconds.min(duration)) / total, &stage);
+            })?;
             done += duration;
             list.push_str(&format!("file '{name}'\n"));
         }
         if !split {
-            let manifest = parts.path().join("parts.txt");
+            let manifest = tmp.path().join("parts.txt");
             fs::File::create(&manifest)?.write_all(list.as_bytes())?;
             report(90., "Joining clips");
             render(
@@ -557,97 +380,5 @@ impl From<Rally> for Cut {
             rally,
             cutoff: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod export_tests {
-    use super::*;
-
-    #[test]
-    fn encoder_respects_copy_and_cpu_only() {
-        let codecs = " V....D libx264 H.264\n V....D h264_videotoolbox H.264";
-        assert_eq!(Encoder::select(false, true, codecs), Encoder::Copy);
-        assert_eq!(Encoder::select(true, true, codecs), Encoder::VideoToolbox);
-        assert_eq!(Encoder::select(true, false, codecs), Encoder::X264);
-        assert_eq!(
-            Encoder::select(true, true, " V....D mpeg4 MPEG-4"),
-            Encoder::Mpeg4
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn hardware_failure_on_second_clip_restarts_only_combined_exports() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir()?;
-        let ffmpeg = root.path().join("ffmpeg");
-        // Leave a truncated second clip, as a real encoder failure can do.
-        fs::write(
-            &ffmpeg,
-            r#"#!/bin/sh
-set -eu
-codec=
-prev=
-for arg do
-    case "$arg" in
-        -encoders) echo " V....D h264_videotoolbox H.264"; exit 0 ;;
-        concat) codec=concat ;;
-    esac
-    case "$prev" in
-        -c:v) codec="$arg" ;;
-        -i) input="$arg" ;;
-    esac
-    prev="$arg"
-done
-case "$codec:$arg" in
-    concat:*) cat "$(dirname "$input")"/*.mov > "$arg" ;;
-    h264_videotoolbox:*/002_*) echo partial > "$arg"; exit 1 ;;
-    *) echo "$codec" > "$arg" ;;
-esac
-"#,
-        )?;
-        fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o700))?;
-        let media = Media {
-            accelerate: true,
-            dir: root.path().to_owned(),
-            _workspace: None,
-        };
-        let cuts: Vec<_> = (0..3)
-            .map(|i| {
-                Cut::from(Rally {
-                    start: i as f64,
-                    end: (i + 1) as f64,
-                    hits: vec![],
-                })
-            })
-            .collect();
-        for split in [false, true] {
-            let dest = tempfile::tempdir()?;
-            let mut progress = vec![];
-            media.export(
-                Path::new("match.mov"),
-                dest.path(),
-                &cuts,
-                split,
-                true,
-                None,
-                |percent, _| progress.push(percent),
-            )?;
-            assert!(progress.windows(2).all(|p| p[0] <= p[1]));
-            assert_eq!(progress.last(), Some(&100));
-            let mut files = fs::read_dir(dest.path())?
-                .map(|entry| entry.unwrap().path())
-                .collect::<Vec<_>>();
-            files.sort();
-            assert_eq!(files.len(), if split { 3 } else { 1 });
-            let mut data = String::new();
-            for path in files {
-                data.push_str(&fs::read_to_string(path)?);
-            }
-            let first = if split { "h264_videotoolbox" } else { "mpeg4" };
-            assert_eq!(data, format!("{first}\nmpeg4\nmpeg4\n"));
-        }
-        Ok(())
     }
 }

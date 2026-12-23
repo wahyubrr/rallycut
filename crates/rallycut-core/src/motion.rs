@@ -21,21 +21,6 @@ impl Default for Court {
     }
 }
 impl Court {
-    pub(crate) fn patch_width(self) -> usize {
-        self.right - self.left
-    }
-    pub fn center_y(self) -> f64 {
-        (self.top + self.bottom) as f64 / (2. * HEIGHT as f64)
-    }
-
-    pub fn contains_normalized(self, x: f32, y: f32) -> bool {
-        let (x, y) = (x * WIDTH as f32, y * HEIGHT as f32);
-        x >= self.left as f32
-            && x < self.right as f32
-            && y >= self.top as f32
-            && y < self.bottom as f32
-    }
-
     pub fn percent([x, y, w, h]: [f64; 4]) -> Result<Self, &'static str> {
         if !(x >= 0. && y >= 0. && w > 0. && h > 0. && x + w <= 100. && y + h <= 100.) {
             return Err("Court must fit inside 0–100 percent");
@@ -72,7 +57,7 @@ impl Court {
         Ok(gray)
     }
 }
-pub(crate) fn noise_floor(a: &[u8], b: &[u8]) -> u8 {
+fn noise_floor(a: &[u8], b: &[u8]) -> u8 {
     let mut hist = [0usize; 256];
     for (&x, &y) in a.iter().zip(b) {
         hist[x.abs_diff(y) as usize] += 1
