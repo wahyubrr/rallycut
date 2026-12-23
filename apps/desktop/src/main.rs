@@ -506,7 +506,7 @@ impl eframe::App for App {
                                 path.push(path[0]);
                                 ui.painter().extend(egui::Shape::dashed_line(
                                     &path,
-                                    egui::Stroke::new(1., accent.gamma_multiply(0.5)),
+                                    egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.5)),
                                     6.,
                                     5.,
                                 ));
@@ -589,7 +589,7 @@ impl eframe::App for App {
                             egui::Frame::NONE
                                 .inner_margin(14)
                                 .corner_radius(14)
-                                .stroke(egui::Stroke::new(1., accent.gamma_multiply(0.4)))
+                                .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.4)))
                                 .fill(accent.gamma_multiply(if self.crop { 0.12 } else { 0.06 }))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());

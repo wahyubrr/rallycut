@@ -184,7 +184,7 @@ impl App {
             if let Some(image) = &p.texture {
                 let size = image.size_vec2();
                 ui.image((
-                    image,
+                    image.id(),
                     size * (210. / size.y).min(ui.available_width() / size.x),
                 ));
             } else if p.pending.is_some() || p.due.is_some() {
