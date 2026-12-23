@@ -8,6 +8,8 @@
 *.[mM][pP]4
 active-points.md
 active-points-*.md
+*_scorecard.html
+*_scorecard-*.html
 
 # Local media tools and builds
 /.ffmpeg/
@@ -28,3 +30,6 @@ Thumbs.db
 # Private release signing material
 /.rallycut-keys/
 *.pk8
+
+# Optional local model weights and native runtimes
+/models/

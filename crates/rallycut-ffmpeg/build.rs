@@ -1,5 +1,21 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(player_ai)");
+    println!("cargo:rerun-if-env-changed=RALLYCUT_ORT_DIR");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        if let Some(root) = env::var_os("RALLYCUT_ORT_DIR") {
+            let headers = PathBuf::from(root).join("include");
+            println!("cargo:rerun-if-changed={}", headers.display());
+            println!("cargo:rerun-if-changed=src/pose_onnx.cpp");
+            cc::Build::new()
+                .cpp(true)
+                .std("c++17")
+                .include(headers)
+                .file("src/pose_onnx.cpp")
+                .compile("pose_onnx");
+            println!("cargo:rustc-cfg=player_ai");
+        }
+    }
     if env::var_os("CARGO_FEATURE_BUNDLE").is_none() {
         return;
     }

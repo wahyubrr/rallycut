@@ -9,3 +9,6 @@ bundle = []
 [dependencies]
 rallycut-core = { path = "../rallycut-core" }
 tempfile = "3.26"
+
+[build-dependencies]
+cc = "1"

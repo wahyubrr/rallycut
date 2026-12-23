@@ -1,6 +1,12 @@
 //! Platform-independent detector. Feed mono 48 kHz PCM, then optionally
 //! adjust candidate scores using motion from decoded grayscale frames.
+pub mod ball;
+pub mod highlight;
+pub mod motion;
+mod reset;
 mod spectrum;
+pub mod strokes;
+
 use spectrum::Spectrum;
 
 #[derive(Debug, Clone, Copy)]
@@ -93,11 +99,26 @@ impl Analyzer {
     }
 }
 
-pub mod motion;
-
 pub fn group(hits: Vec<Hit>, threshold: f64, duration: f64) -> Vec<Rally> {
+    group_with(hits, threshold, duration, None)
+}
+
+pub fn group_with(
+    mut hits: Vec<Hit>,
+    threshold: f64,
+    duration: f64,
+    tracker: Option<&strokes::Tracker>,
+) -> Vec<Rally> {
+    hits.retain(|h| h.score >= threshold);
+    reset::exchanges(hits, tracker)
+        .into_iter()
+        .flat_map(|part| group_exchange(part, threshold, duration))
+        .collect()
+}
+
+fn group_exchange(hits: Vec<Hit>, threshold: f64, duration: f64) -> Vec<Rally> {
     let mut groups: Vec<Vec<Hit>> = vec![];
-    for hit in hits.into_iter().filter(|h| h.score >= threshold) {
+    for hit in hits {
         if let Some(last) = groups.last_mut() {
             let mut gaps: Vec<_> = last
                 .windows(2)
