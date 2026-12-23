@@ -77,6 +77,8 @@ jobs:
           cargo build --release --manifest-path apps/desktop/Cargo.toml
           cp target/release/rallycut"$EXT" "$PACKAGE/"
           cp apps/desktop/target/release/rallycut-desktop"$EXT" "$PACKAGE/RallyCut-Desktop$EXT"
+          mkdir -p "$PACKAGE/docs"
+          cp docs/detection.md "$PACKAGE/docs/"
           cp README.md media/FFmpeg-LICENSE.txt media/ffmpeg-commit.txt media/build-media.sh media/ffmpeg-source.tar.gz "$PACKAGE/"
           cp apps/desktop/Cargo.lock "$PACKAGE/desktop-Cargo.lock"
       - name: Process sample with embedded tools
@@ -85,8 +87,14 @@ jobs:
           "./$PACKAGE/rallycut$EXT" -i media/sample.mp4 -o check --threshold 1
           test -s check/active-points.md
           test -s check/sample_combined.mov
+          "./$PACKAGE/rallycut$EXT" -i media/sample.mp4 -o highlight --highlight --timestamp-only --threshold 1
+          grep -q "repeated bounce filter on" highlight/active-points.md
           "./$PACKAGE/rallycut$EXT" -i media/sample.mp4 -o precise --fast --precise --threshold 1
           test -s precise/sample_combined.mov
+          "./$PACKAGE/rallycut$EXT" -i media/sample.mp4 -o crop --smart-crop portrait --zoom 1.25 --crop-only
+          test -s crop/sample_combined.mov
+          "./$PACKAGE/rallycut$EXT" -i media/sample.mp4 --smart-crop landscape --preview-percent 25 > preview.rgba
+          test "$(wc -c < preview.rgba)" -eq 589824
       - name: Archive portable folder
         id: package
         run: |

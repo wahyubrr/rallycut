@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod preview;
 mod updates;
 use eframe::egui::{self, Color32, RichText, Vec2};
 use std::{
@@ -45,6 +46,13 @@ enum Mode {
     Split,
     Report,
 }
+
+#[derive(PartialEq, Clone, Copy)]
+enum Detection {
+    Standard,
+    Fast,
+    Highlight,
+}
 struct Job {
     child: Child,
     messages: Receiver<String>,
@@ -63,8 +71,22 @@ struct App {
     sources: Vec<PathBuf>,
     output: Option<PathBuf>,
     mode: Mode,
-    fast: bool,
+    detection: Detection,
+    minimum_hits: usize,
+    hit_gap: f32,
+    lead_in: f32,
+    follow_through: f32,
+    allow_missed: bool,
+    verify_motion: bool,
+    verify_strokes: bool,
     precise: bool,
+    crop: bool,
+    ball_trail: bool,
+    preview: preview::Preview,
+    portrait: bool,
+    zoom: f32,
+    vertical: Option<u8>,
+    full_video: bool,
     threshold: i32,
     court: String,
     job: Option<Job>,
@@ -82,8 +104,22 @@ impl Default for App {
             sources: vec![],
             output: None,
             mode: Mode::Combined,
-            fast: false,
+            detection: Detection::Standard,
+            minimum_hits: 3,
+            hit_gap: 4.,
+            lead_in: 2.5,
+            follow_through: 2.5,
+            allow_missed: true,
+            verify_motion: true,
+            verify_strokes: true,
             precise: false,
+            crop: false,
+            ball_trail: false,
+            preview: Default::default(),
+            portrait: true,
+            zoom: 1.0,
+            vertical: None,
+            full_video: false,
             threshold: 9,
             court: String::new(),
             job: None,
@@ -133,6 +169,7 @@ impl App {
         let dirs: BTreeSet<_> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
         paths.retain(|p| p.is_dir() || !p.parent().is_some_and(|dir| dirs.contains(dir)));
         self.sources = paths;
+        self.preview = Default::default();
         self.results.clear();
         self.status = "Ready".into();
     }
@@ -156,6 +193,30 @@ impl App {
             first.join("output").display().to_string()
         }
     }
+    fn processing_note(&self) -> Option<&'static str> {
+        if self.mode != Mode::Report {
+            if self.crop {
+                return Some("Smart Crop tracks the action and re-encodes the video. This can take several minutes.");
+            }
+            if self.precise {
+                return Some(
+                    "Precise cuts re-encode video and audio. This can take several minutes.",
+                );
+            }
+        }
+        if (self.detection == Detection::Standard
+            || (self.detection == Detection::Highlight && self.verify_motion))
+            && self.job.as_ref().and_then(|job| job.progress).is_none()
+        {
+            return Some("Analyzing the full recording for rallies can take several minutes.");
+        }
+        if self.sources.len() > 1 || self.sources.first().is_some_and(|p| p.is_dir()) {
+            return Some(
+                "RallyCut processes recordings one at a time. Large batches can take a while.",
+            );
+        }
+        None
+    }
     fn start(&mut self) -> std::io::Result<()> {
         self.results.clear();
         let mut cmd = Command::new(engine_path()?);
@@ -170,10 +231,52 @@ impl App {
         if let Some(out) = &self.output {
             cmd.arg("-o").arg(out);
         }
-        if self.fast {
+        let cropping = self.crop && self.mode != Mode::Report;
+        let full = cropping && self.full_video && self.mode == Mode::Combined;
+        if cropping {
+            cmd.args([
+                "--smart-crop",
+                if self.portrait {
+                    "portrait"
+                } else {
+                    "landscape"
+                },
+                "--zoom",
+            ])
+            .arg(format!("{:.2}", self.zoom));
+            if let Some(position) = self.vertical {
+                cmd.arg("--vertical").arg(position.to_string());
+            }
+            if self.ball_trail {
+                cmd.arg("--ball-trail");
+            }
+            if full {
+                cmd.arg("--crop-only");
+            }
+        }
+        if self.detection == Detection::Fast && !full {
             cmd.arg("--fast");
         } else if !self.court.trim().is_empty() {
             cmd.arg("--court").arg(self.court.trim());
+        }
+        if self.detection == Detection::Highlight && !full {
+            cmd.arg("--highlight")
+                .arg("--min-hits")
+                .arg(self.minimum_hits.to_string())
+                .arg("--hit-gap")
+                .arg(self.hit_gap.to_string())
+                .arg("--lead-in")
+                .arg(self.lead_in.to_string())
+                .arg("--follow-through")
+                .arg(self.follow_through.to_string());
+            if !self.allow_missed {
+                cmd.arg("--strict-gap");
+            }
+            if !self.verify_motion {
+                cmd.arg("--audio-only");
+            } else if !self.verify_strokes {
+                cmd.arg("--basic-motion");
+            }
         }
         if self.mode == Mode::Report {
             cmd.arg("--timestamp-only");
@@ -181,7 +284,7 @@ impl App {
             if self.mode == Mode::Split {
                 cmd.arg("--split");
             }
-            if self.precise {
+            if self.precise && !cropping {
                 cmd.arg("--precise");
             }
         }
@@ -482,6 +585,76 @@ impl eframe::App for App {
                             },
                         );
                         ui.add_space(8.);
+                        ui.add_enabled_ui(self.mode != Mode::Report, |ui| {
+                            egui::Frame::NONE
+                                .inner_margin(14)
+                                .corner_radius(14)
+                                .stroke(egui::Stroke::new(1., accent.gamma_multiply(0.4)))
+                                .fill(accent.gamma_multiply(if self.crop { 0.12 } else { 0.06 }))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().icon_width = 22.;
+                                        ui.checkbox(
+                                            &mut self.crop,
+                                            RichText::new("Smart Crop")
+                                                .strong()
+                                                .size(19.)
+                                                .color(accent),
+                                        );
+                                        ui.weak("Horizontal auto-pan • Fixed zoom and height");
+                                    });
+                                    if self.crop && self.mode != Mode::Report {
+                                        ui.horizontal(|ui| {
+                                            ui.selectable_value(
+                                                &mut self.portrait,
+                                                true,
+                                                "Portrait  9:16",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.portrait,
+                                                false,
+                                                "Landscape  16:9",
+                                            );
+                                        });
+                                        ui.add(
+                                            egui::Slider::new(&mut self.zoom, 1.0..=3.0)
+                                                .step_by(0.05)
+                                                .fixed_decimals(2)
+                                                .suffix("×")
+                                                .text("Fixed zoom"),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.strong("Vertical position");
+                                            ui.label(self.vertical.map(|v| format!("{v}%")).unwrap_or_else(|| "Court center".into()));
+                                            if ui.button("Reset").clicked() {
+                                                self.vertical = None;
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Top");
+                                            let mut position = self.vertical.unwrap_or(50);
+                                            if ui.add(egui::Slider::new(&mut position, 0..=100).show_value(false)).changed() {
+                                                self.vertical = Some(position);
+                                            }
+                                            ui.label("Bottom");
+                                        });
+                                        ui.weak("Zoom in if the frame already uses the full height.");
+                                        ui.checkbox(&mut self.ball_trail, "Ball Trail")
+                                            .on_hover_text("Show a fading trail behind the detected ball in preview and export.");
+                                        self.crop_preview(ui);
+                                        if self.mode == Mode::Combined {
+                                            ui.checkbox(
+                                                &mut self.full_video,
+                                                "Crop full video without cutting rallies",
+                                            );
+                                        }
+                                        ui.weak(
+                                            "Cropping re-encodes video. Panning needs extra width.",
+                                        );
+                                    }
+                                });
+                        });
                         ui.strong("Export");
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.;
@@ -533,27 +706,56 @@ impl eframe::App for App {
                             );
                         });
                         ui.separator();
-                        ui.collapsing("Detection and quality", |ui| {
-                            ui.checkbox(&mut self.fast, "Fast mode • Use audio only");
-                            ui.add_enabled(
-                                self.mode != Mode::Report,
-                                egui::Checkbox::new(
-                                    &mut self.precise,
-                                    "Precise cuts • Re-encode video and audio",
-                                ),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.threshold, 3..=25)
-                                    .text("Detection threshold"),
-                            );
-                            ui.add_enabled(
-                                !self.fast,
-                                egui::TextEdit::singleline(&mut self.court)
-                                    .hint_text("Court %: left, top, width, height"),
-                            );
-                        });
+                        if !(self.crop && self.full_video && self.mode == Mode::Combined) {
+                            ui.collapsing("Detection and quality", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(&mut self.detection, Detection::Standard, "Standard");
+                                    ui.selectable_value(&mut self.detection, Detection::Fast, "Fast");
+                                    ui.selectable_value(&mut self.detection, Detection::Highlight, "Highlight");
+                                });
+                                if self.detection == Detection::Highlight {
+                                    ui.weak("Keeps qualifying rallies from the first detected hit. Requires audio.");
+                                    ui.add(egui::Slider::new(&mut self.minimum_hits, 3..=30).text("Minimum hits per rally"));
+                                    ui.add(egui::Slider::new(&mut self.hit_gap, 2.0..=8.0).step_by(0.5).text("Maximum hit gap (s)"));
+                                    ui.add(egui::Slider::new(&mut self.lead_in, 0.0..=10.0).step_by(0.5).text("Before first hit (s)"));
+                                    ui.add(egui::Slider::new(&mut self.follow_through, 0.0..=10.0).step_by(0.5).text("After last hit (s)"));
+                                    ui.checkbox(&mut self.allow_missed,"Allow missed hits");
+                                    ui.checkbox(&mut self.verify_motion,"Verify player movement");
+                                    if self.verify_motion {
+                                        ui.checkbox(&mut self.verify_strokes,"Require two stroke-like movements")
+                                            .on_hover_text("Checks for swings and filters repeated bounces near a stationary player before counting hits.");
+                                    }
+                                }
+                                ui.add_enabled(
+                                    self.mode != Mode::Report && !self.crop,
+                                    egui::Checkbox::new(
+                                        &mut self.precise,
+                                        "Precise cuts • Re-encode video and audio",
+                                    ),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut self.threshold, 3..=25)
+                                        .text("Detection threshold"),
+                                );
+                                    ui.add_enabled(
+                                        self.detection != Detection::Fast,
+                                        egui::TextEdit::singleline(&mut self.court)
+                                            .hint_text("Court %: left, top, width, height"),
+                                    );
+                            });
+                        }
                     });
                     ui.add_space(8.);
+                    if let Some(note) = self.processing_note() {
+                        egui::Frame::NONE
+                            .fill(accent.gamma_multiply(0.10))
+                            .corner_radius(10)
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(note);
+                            });
+                    }
                     let progress = self.job.as_ref().and_then(|job| job.progress);
                     if let Some(percent) = progress {
                         ui.add(
@@ -644,7 +846,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("RallyCut")
             .with_icon(logo())
-            .with_inner_size([588., 568.])
+            .with_inner_size([608., 675.])
             .with_min_inner_size([520., 440.]),
         ..Default::default()
     };

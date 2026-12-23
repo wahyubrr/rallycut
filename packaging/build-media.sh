@@ -27,7 +27,7 @@ cp COPYING.LGPLv2.1 "$out/FFmpeg-LICENSE.txt"
     --enable-encoder=rawvideo,pcm_f32le,mpeg4,aac \
     --enable-parser=h264,hevc,mpeg4video,aac,mpegaudio,ac3,opus,av1,vp9 \
     --enable-bsf=noise,aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata \
-    --enable-filter=scale,format,fps,aresample,aformat,transpose,hflip,vflip,rotate,trim,atrim,null,anull,buffer,buffersink,abuffer,abuffersink
+    --enable-filter=sendcmd,drawbox,crop,setsar,scale,format,fps,aresample,aformat,transpose,hflip,vflip,rotate,trim,atrim,null,anull,buffer,buffersink,abuffer,abuffersink
 make -j"$(nproc)" "ffmpeg$suffix" "ffprobe$suffix"
 cp "ffmpeg$suffix" "ffprobe$suffix" "$out/"
 cp "$root/packaging/build-media.sh" "$out/"
